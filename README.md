@@ -31,9 +31,17 @@ Install the same package on every trainer and inference worker. The following pa
 | Miles | [244fe295a0](https://github.com/radixark/miles/commit/244fe295a0b7a5aac3c03fba7f3a04de1bb90d46) | [Miles patch](integrations/miles-phase2.patch) |
 | SGLang | [cac8f20050](https://github.com/sgl-project/sglang-torchtpu/commit/cac8f20050f341aae8f8cf8f493040894570a316) | [SGLang patch](integrations/sglang-torchtpu-phase2.patch) |
 
+## 122B launcher and shutdown
+
+The [benchmark launcher](benchmarks/qwen35_122b/run.sh) targets four trainer hosts and two two-host TP16/EP16 engines. Set `MILES_ROOT`, `SGLANG_ROOT`, `MILES_MODEL_SRC_DIR`, `MILES_PROMPT_DATA` and a shared `MILES_OUTPUT_DIR` on each host. Supply ordered comma-separated `TRAINER_IPS` and `ROLLOUT_IPS`, with each engine’s two hosts in TPU worker order. Set `RUN_ENV` to the absolute path of [tuning.sh](benchmarks/qwen35_122b/tuning.sh) for the measured transport settings.
+
+Run `bash benchmarks/qwen35_122b/run.sh trainer INDEX` or `bash benchmarks/qwen35_122b/run.sh rollout INDEX` once per dedicated host, using indices 0 through 3 in each role. These scripts assume the pinned TPU image and local model and dataset files. The original experiment also used the recipe’s fast-init and checkpoint-reader patches plus temporary measurement probes. The launcher runs training without injecting those probes or replaying captured weights.
+
+The launcher keeps the Ray head alive until service parents report their exit status. SGLang’s leader broadcasts the shutdown request while followers remain connected. See the [shutdown validation and annotated launcher](docs/benchmarks/122b-shutdown.html).
+
 ## Evidence and design history
 
-- [Review fixes and hardware validation](docs/benchmarks/122b-fixed.html)
+- [Review fixes and hardware validation](docs/benchmarks/122b-fixed.html) · [Rank evidence](docs/benchmarks/122b-fixed-evidence.json) · [Standalone hardware checks](docs/benchmarks/122b-hardware-checks.json) · [Implementation walkthrough](docs/benchmarks/122b-fixed-walkthrough.html)
 - [Original design review and release gates](docs/review.html)
 - [Earlier 0.2.0a1 Qwen3.5-122B-A10B results](docs/benchmarks/122b-results.html) and [rank-level evidence](docs/benchmarks/122b-evidence.json)
 - [Phase 2 session tests](docs/phase2.html) and [device comparisons](docs/benchmarks/phase2-tpu-checks.csv)

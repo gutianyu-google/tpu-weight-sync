@@ -1,0 +1,63 @@
+{
+  "date_utc": "2026-12-25",
+  "scope": "Post-benchmark shutdown with real Qwen3.5-122B-A10B weights, one 8-chip TPU slice on two hosts, TP16/EP16, two co-located Ray nodes, no RL steps or replay",
+  "ray_version": "2.58.2",
+  "checkpoint_files_verified_per_host": 47,
+  "ray_worker_port_range": [
+    20000,
+    20999
+  ],
+  "ray_worker": {
+    "requested_utc": "03:16:56.889",
+    "drained_utc": "03:16:57.392",
+    "cli_after_requested_sigterm": 1
+  },
+  "ray_head": {
+    "requested_utc": "03:17:02.989",
+    "drained_utc": "03:17:03.494",
+    "cli_after_requested_sigterm": 1
+  },
+  "launcher_exit_codes": {
+    "ray_head": 0,
+    "ray_worker": 0,
+    "sglang_leader": 0,
+    "sglang_follower": 0
+  },
+  "sglang_follower_scheduler_exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "health_http": 200,
+  "in_flight_at_drain": 0,
+  "ports_checked": [
+    6379,
+    8265,
+    10011,
+    29580,
+    30000
+  ],
+  "remaining_listeners_per_host": [
+    0,
+    0
+  ],
+  "remaining_tpu_owners_per_host": [
+    0,
+    0
+  ],
+  "launcher_sha256": {
+    "launch.py": "2a0ed475be54e3ef2f67f75c774bd44b3eebe07ba81642eec4925096422e8920",
+    "drain.py": "4eb4091acd1dceed153ba4429d7e1422cdcb2cef01ac561255b2415ff6ce05b4"
+  },
+  "tests": {
+    "package": 67,
+    "framework_integration": 1,
+    "shutdown_included": 6,
+    "dry_run_roles": 8
+  }
+}
