@@ -41,6 +41,7 @@ The launcher keeps the Ray head alive until service parents report their exit st
 
 ## Evidence and design history
 
+- [32-chip Qwen3.5 122B rerun and recipe comparison](docs/benchmarks/122b-drain32.html) · [Throughput preset for RUN_ENV](benchmarks/qwen35_122b/throughput.sh) · [Step profiles and shutdown](docs/benchmarks/122b-drain32-profile.json) · [Rank checks and timings](docs/benchmarks/122b-drain32-evidence.json)
 - [Review fixes and hardware validation](docs/benchmarks/122b-fixed.html) · [Rank evidence](docs/benchmarks/122b-fixed-evidence.json) · [Standalone hardware checks](docs/benchmarks/122b-hardware-checks.json) · [Implementation walkthrough](docs/benchmarks/122b-fixed-walkthrough.html)
 - [Original design review and release gates](docs/review.html)
 - [Earlier 0.2.0a1 Qwen3.5-122B-A10B results](docs/benchmarks/122b-results.html) and [rank-level evidence](docs/benchmarks/122b-evidence.json)
