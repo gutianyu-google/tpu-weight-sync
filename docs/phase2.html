@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TPU weight sync · Phase 2 validation</title>
+<style>
+body{margin:0;background:#f7fafb;color:#12273a;font:16px/1.55 system-ui}main{max-width:1030px;margin:auto;padding:3vw}h1,h2{line-height:1.12;letter-spacing:-.04em}h1{font-size:clamp(35px,5vw,62px);margin:12px 0}h2{margin:42px 0 14px}a{color:#075e94}nav{display:flex;flex-wrap:wrap;gap:18px;font-weight:600}small,b{color:#00695d}section{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:14px;margin:24px 0}article,details{background:white;border:1px solid #d7e2e7;border-radius:12px;padding:17px}strong{font-weight:680}article b{display:block;font-size:26px}p{max-width:85ch}pre{background:#102d3b;color:#e4faf5;border-radius:12px;padding:18px;overflow:auto;font-size:14px}code{overflow-wrap:anywhere}table{width:100%;border-collapse:collapse;text-align:left;font-size:15px}td,th{border-bottom:1px solid #d2e1e5;vertical-align:top;padding:10px}th{background:#e9f3f2}summary{cursor:pointer;font-weight:650}aside{border-left:4px solid #168e7b;padding:6px 18px}div{overflow:auto}
+</style></head><body><main>
+<small>PHASE 2 &nbsp; / &nbsp; 24 DECEMBER 2026 UTC &nbsp; / &nbsp; LOCAL ALPHA</small>
+<h1>Cross-slice TPU weight sync</h1>
+<p>The same package handled independent rank pairs and one coordinated eight-rank transfer. Inference read each installed BF16 tensor back from device memory and compared every byte with an independently generated reference.</p>
+<nav><a href="design.html">Original proposal</a><a href="validation.html">Phase 1 checks</a></nav>
+<section><article><b>4 + 4 chips</b>Two independent TPU allocations, one host per slice</article><article><b>144 / 144</b>Receiver byte comparisons passed, plus 144 sender checks</article><article><b>TP = 8</b>All eight receivers rebuilt the full tensor after a single shard changed</article><article><b>Released</b>Both test allocations removed after all four jobs finished</article></section>
+<aside><strong>Scope.</strong> These are synthetic correctness tests. TPU runs used the packaged sender and coordinator, and the TP runs used the updated SGLang receiver with a dense linear layer. The paired runs used the package receiver directly. Miles and SGLang handlers ran together on CPU with scheduler RPC and distributed context replaced. A real Ray training loop, 397B model, 32-chip checksum probe, sustained load, shared-slice hardware and model-specific pre-tiling remain unverified for this wheel.</aside>
+<h2>What moved</h2>
+<p><a href="https://github.com/radixark/tpu-weight-sync">tpu-weight-sync</a> owns the TCP transfer, lossless codec, snapshots, relay and receiver buffers. Miles still decides what to export and when a policy becomes visible. SGLang still chooses the tensor layouts and loads its parameters. The coordinator runs on the existing trainer leader, so there is no new deployed service.</p>
+<pre>tpu_weight_sync/delta/
+  __init__.py                    lazy session exports
+  manifest.py                    shard coverage and dtype agreement
+  coordinator.py                 registration, routes, prepare, install and commit
+  sender.py                      per-rank snapshots, encoding and sockets
+  receiver.py                    host mirror, transfer to device and TP gather
+  _native.py  _compat.py         shared optimized codec and compatibility functions
+  v1.py  _frames.py  _gap.py     original stateless codec and framing</pre>
+<div><table><tr><th>Boundary</th><th>Actual operations and contract</th></tr>
+<tr><td>Trainer</td><td>Stage each sorted weight as <code>(name, host_tensor, ShardBlock(dim,count,index) or None)</code>. Keep storage stable through send. <code>gather_manifest(local, group=cpu_group)</code> checks agreement, real ownership and missing shards. A meta tensor supplies shape without storage.</td></tr>
+<tr><td>Rank zero</td><td><code>Coordinator(..., dispatch=callback)</code> calls the existing <code>tpu_delta.init_receiver</code>, <code>begin_receive</code> and <code>install</code> operations with per-cell requests. Dispatch returns successful IDs. <code>prepare</code> yields a serializable plan for all ranks. By default all cells must answer. Miles can allow partial preparation under the existing weight-update fault tolerance option. Every prepared cell must install.</td></tr>
+<tr><td>Every rank</td><td><code>Sender.send(local, plan)</code> returns provisional snapshots, raw bytes, shard frame bytes and dirty count. Each sender reports completion even with zero changes. Matching multi-engine layouts can relay full anchors. Warm deltas go directly to their targets.</td></tr>
+<tr><td>Inference</td><td>SGLang builds <code>ReceiveSpec</code> objects and passes model callbacks to <code>Receiver</code>. <code>begin_receive</code> checks stream and version. <code>install</code> supplies changed weights to the loader. Sharded dense tensors gather on the TPU interconnect. <code>shutdown</code> stops the listener.</td></tr>
+<tr><td>Commit and recovery</td><td>After every sender finishes, the leader calls <code>install(plan)</code>. Promote the coordinator and sender results only on success. On uncertainty, reset both and replace the receiver on the next full anchor. Fused encoding can mutate old bytes. Retaining the last pointer would be unsafe.</td></tr>
+</table></div>
+<p><strong>Publication is a separate decision.</strong> A background transfer can succeed before the rollout controller or executor rejects publication. Miles saves a one-use receipt after both acknowledge, keyed by run, trainer and pool. The next attempt checks the cell hashes, prior attempt UUID and policy version on every trainer rank. Missing evidence, a restart or any dissent forces a full refresh. This process-local design trades a possible extra full transfer for simple restart recovery. It does not roll back a partially installed model or change the existing policy ordinal scheme.</p>
+<h2>Hardware evidence</h2>
+<div><table><tr><th>Case</th><th>Receiver checks</th><th>Full shard frames</th><th>Sparse shard frames</th><th>Unchanged</th></tr>
+<tr><td>8 independent pairs, 2 MiB each</td><td>40</td><td>2,097,261 B per rank</td><td>2,245–2,246 B per rank</td><td>0 B</td></tr>
+<tr><td>8 independent pairs, 32 MiB each</td><td>40</td><td>33,554,540–33,554,541 B per rank</td><td>33,801–33,802 B per rank</td><td>0 B</td></tr>
+<tr><td>TP=8, 32 MiB logical weight</td><td>32</td><td>33,555,342 B total</td><td>130 B then 132 B total</td><td>0 B</td></tr>
+<tr><td>TP=8, 128 MiB logical weight</td><td>32</td><td>134,218,638 B total</td><td>130 B then 132 B total</td><td>0 B</td></tr>
+</table></div>
+<p>The paired runs changed one word in every 997 and tested a full anchor, two deltas, a no-op and a forced full refresh. The TP runs changed exactly one BF16 word on rank 0, sent a no-op, then changed one on rank 7. Every receiver compared its complete parameter, including untouched rows. The CSV keeps both paired delta records per rank. The paired log did not distinguish their step numbers.</p>
+<p>Byte counts are the sender’s shard header plus body. Completion messages, frame prefixes, control RPCs, TCP overhead and TPU collective traffic are excluded. A no-op still sends completion messages. These synthetic densities do not establish throughput, speedup or compression for a training job.</p>
+<h2>Regression evidence</h2>
+<table><tr><th>Test</th><th>Result</th></tr>
+<tr><td>Installed wheel</td><td>31 passed with native codec, 31 with <code>TPU_DELTA_DISABLE_C_CODEC=1</code>. Includes two senders, two receivers, relay, direct deltas, manifest failures and commit ordering.</td></tr>
+<tr><td>Miles</td><td>195 passed across delta, replay, ordering, placement and TorchNative actor tests. A separate 22 passed with threaded sending, header hoisting, skip-unchanged-copy, profiling and tower skipping. Three fake-mesh cases initially lacked Gloo. The two affected fixture functions now explicitly disable tower voting in those cases.</td></tr>
+<tr><td>SGLang</td><td>88 passed and 8 subtests passed across delta and Raiden. The multi-chunk load-failure case exceeded its 30-second deadline once during concurrent testing. It passed alone and on full rerun with no timeout change. The cause was not established.</td></tr>
+<tr><td>Both framework adapters</td><td>1 CPU integration passed. Full, changed, unchanged, loader rejection and same-step retry all used the same model parameter. Compatibility checks passed 36 input combinations in both directions for each of two wrappers with native enabled and disabled.</td></tr>
+<tr><td>Packaging</td><td>All wheel Python modules match the current source. Patch checks passed against the two clean base indexes and in reverse against the edited trees. Ruff E9 and F checks passed. Full builds, image pins, Bazel and broad CI were outside the executed checks.</td></tr></table>
+<h2>Run the local alpha</h2>
+<p>Both integrations are local on <code>phase2-shared-sync</code> based on <a href="https://github.com/radixark/miles/pull/5632">Miles #5632</a> at <code>244fe295a0</code> and <a href="https://github.com/sgl-project/sglang-torchtpu/pull/3067">SGLang #3067</a> at <code>cac8f20050</code>. The existing checkouts already contain the patches. The recipe, exp12b scratch work and separate hardware results are excluded. No remote branches or releases changed.</p>
+<p>Use each framework’s prepared environment with its normal dependencies. Install the same wheel on both sides. With the wheel beside a repos directory containing both framework checkouts, the local install is</p>
+<pre>python -m pip install ./tpu_weight_sync-0.2.0a1-py3-none-any.whl
+# Trainer environment
+python -m pip install -e './repos/miles[tpu-delta]'
+# Inference environment
+python -m pip install -e ./repos/sglang-torchtpu/python/
+python -m pip install --no-deps -e './repos/sglang-torchtpu[tpu-delta]'</pre>
+<p>Miles retains the default <code>broadcast</code>. Select <code>--update-weight-transfer-mode tpu-delta</code> explicitly. The existing <code>--tpu-sync-return-after-d2h</code> remains off by default and only overlaps eligible warm transfers. The separate <code>tpu-sync</code> and <code>ici</code> routes keep their prior implementations. The SGLang registry leaves the optional delta handlers out when the wheel is absent. Install both sides before selecting delta.</p>
+<details><summary>Reproduce the hardware probes</summary>
+<p>Use two separate single-host slices with matching process counts, mutually reachable private IPs, the same wheel and the patched SGLang adapter. Use only a trusted network. From the package source root on each host set ROLE to trainer or receiver, BIND to its own IP and PEER to the other host. Run the corresponding commands on both hosts with a separate torchrun job on each. These topology values describe the tested four-chip slices.</p>
+<pre>export TORCH_TPU_TOPOLOGY=2,2,1,2 OMP_NUM_THREADS=1
+export TORCH_TPU_SLICEBUILDER_ADDRESSES=$(printf '127.0.0.1:%d,' {8070..8077} | sed 's/,$//')
+export NO_PROXY="$BIND,$PEER,127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+python -m torch.distributed.run --standalone --nproc-per-node=8 \
+  tests/integration/cross_slice.py "$ROLE" --bind "$BIND" --peer "$PEER" --width 4096 --port 29200
+python -m torch.distributed.run --standalone --nproc-per-node=8 \
+  tests/integration/cross_slice_tp.py "$ROLE" --bind "$BIND" --peer "$PEER" --width 8192 --port 29400</pre>
+<p>Also run the first script with width 1024 and the second with 4096. The test hosts loaded the unpacked wheel and, for TP, the two SGLang receiver modules staged in an isolated import directory over the existing SGLang runtime. The trainer pod did not contain Miles. The hardware image provided torch 2.11.0+cpu, torch_tpu 0.2.1.dev20261028201649, NumPy 2.3.5 and zstandard 0.25.0. Native prewarm succeeded on both.</p>
+<p>Wheel SHA-256 <code>37e004fbcb771083075fb9c98c7c44535d895b255c096d26ac7423d9cf6fc9a7</code></p></details>
+<h2>Check your understanding</h2>
+<details><summary>Why can a successful send still require a full transfer next time?</summary><p>The sender only knows that it delivered frames. A loader can reject a parameter, a cell can restart, or Miles can fail to publish the version. The next update needs proof that all ranks and the same receivers agree on the same previous policy. Without that proof a delta might be applied to different bytes.</p></details>
+<details><summary>Why should an unchanged TP rank receive a new weight?</summary><p>It owns one part of the transfer but its loader needs the full logical tensor. If the first or last shard changes, every rank joins the same gather. The checks compare all rows on every device.</p></details>
+</main></body></html>

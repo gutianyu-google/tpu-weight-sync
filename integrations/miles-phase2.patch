@@ -1,0 +1,3409 @@
+diff --git a/miles/backends/training_utils/torch_native/actor.py b/miles/backends/training_utils/torch_native/actor.py
+index ebf9e9f69d..0f9d721667 100644
+--- a/miles/backends/training_utils/torch_native/actor.py
++++ b/miles/backends/training_utils/torch_native/actor.py
+@@ -94,6 +94,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
+     max_samples_per_microbatch: int | None = None
+     _pending_save: PendingSave | None = None
+     _pending_verify_version: tuple[Sequence, int] | None = None
++    _delta_candidate: tuple[str, int] | None = None
+
+     def _step_runner(self) -> StepRunner:
+         raise NotImplementedError
+@@ -454,6 +455,14 @@ class TorchNativeTrainRayActor(TrainRayActor):
+             rollout_engines, weight_version = pending_verify
+             self.weight_updater.verify_engine_version(rollout_engines, weight_version=weight_version)
+
++    def _prepare_delta_attempt(self, info: UpdatableEngines) -> None:
++        # A local send or a background join cannot authorize reuse of a published policy.
++        self.weight_updater.wait_pending_sync()
++        matches = self._delta_candidate is not None and self._delta_candidate == info.published_delta
++        if not _true_on_every_rank(matches):
++            self.weight_updater.protocol.invalidate_baseline()
++        self._delta_candidate = None
++
+     @timer
+     def update_weights(
+         self,
+@@ -466,11 +475,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
+             return WeightUpdateOutput(weight_version=None, failed_cell_ids=())
+         if self._pending_verify_version is not None:
+             self.wait_pending_weight_update()
++        if self.args.update_weight_transfer_mode == "tpu-delta":
++            self._prepare_delta_attempt(info)
+         self.weight_updater.reconnect_if_needed(info)
+         print_memory("before update_weights")
+         next_version = self._published_weight_version + 1
+         if self.weight_updater.update_weights(weight_version=next_version, export_dir=export_dir):
+             self._published_weight_version = next_version
++            if self.args.update_weight_transfer_mode == "tpu-delta":
++                self._delta_candidate = (debug_weight_update_id, next_version)
+         print_memory("after update_weights")
+
+         if self.args.ci_test and self._published_weight_version > 0:
+diff --git a/miles/backends/training_utils/weight_update/protocols/tpu_delta.py b/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
+index 99709c6015..3099cad2da 100644
+--- a/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
++++ b/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
+@@ -10,36 +10,48 @@ engine rank whose mirror holds an overlapping slice. Control orchestration reuse
+
+ from __future__ import annotations
+
+-import ctypes
+-import hmac
+ import importlib.util
+-import json
+ import logging
+ import math
+ import os
+-import platform
+-import queue
+-import random
+ import re
+ import socket
+ import threading
+ import time
+-import urllib.error
+-import urllib.request
+-import uuid
+-import weakref
+-import zlib
++import urllib.request  # noqa: F401 - preserve the background HTTP test patch point
+ from argparse import Namespace
+ from collections import defaultdict
+ from collections.abc import Callable, Iterator, Sequence
+-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from typing import Any
+
+ import numpy as np
+ import torch
+ import torch.distributed as dist
+ from torch.distributed.tensor import DTensor, Replicate
++from tpu_weight_sync.delta._compat import prewarm_c_codec
++from tpu_weight_sync.delta.coordinator import (
++    _EXPERT_LAYOUT_ROW_MAJOR,
++    _EXPERT_LAYOUT_TILED,
++    Coordinator,
++    _post_bg_json,
++    _RegistrationServer,
++)
++from tpu_weight_sync.delta.manifest import gather_manifest
++from tpu_weight_sync.delta.sender import (
++    _DEFAULT_ENC_WORKERS,
++    _MIN_TP_SHARD_BYTES,
++    Sender,
++    SendResult,
++    _apply_numa_to_thread,
++    _build_numa_pin_config,
++    _env_flag,
++    _is_grouped_expert,
++    _is_tp_sharded_non_expert,
++    _NumaPinConfig,
++    _replicated_owner,
++    _SliceKey,
++)
++from tpu_weight_sync.delta.sender import _route_shard as _route_shard
+
+ from miles.backends.fsdp_utils.dtensor import gather_full_param
+ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+@@ -48,14 +60,12 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import Weigh
+ from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+ from miles.backends.training_utils.weight_update.protocols.tpu_sync import (
+     _call_engines,
+-    _engine_job_name,
+     _fsdp_shard_block,
+-    _full_shape,
+-    _gather_and_validate_manifest,
+     _has_oversized_base,
+     _LocalWeight,
+     _ShardBlock,
+ )
++from miles.backends.training_utils.weight_update.protocols.tpu_sync import _full_shape as _full_shape
+ from miles.backends.training_utils.weight_update.rollout_cell_updater import (
+     _RolloutCellUpdater,
+     create_rollout_cell_updaters,
+@@ -67,47 +77,18 @@ from miles.backends.training_utils.weight_update.session import (
+     maybe_resume_engines,
+     set_weight_version,
+ )
+-from miles.utils.disk_delta import NUM_WORKERS
+ from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_group
+-from miles.utils.gap_byteplane import (
+-    ENCODING_FULL_RAW,
+-    ENCODING_UNCHANGED,
+-    FULL_BASE_VERSION,
+-    MSG_RELAY_DONE,
+-    MSG_RELAY_SHARD,
+-    MSG_SHARD,
+-    MSG_SYNC_DONE,
+-    RELAY_HOPS_STRUCT,
+-    SYNC_DONE_STRUCT,
+-    adler32_u32,
+-    encode_gap_byteplane_zstd,
+-    encode_gap_byteplane_zstd_fused_ptr,
+-    encode_shard_header,
+-    is_equal_u8,
+-    pack_frame_prefix,
+-    prewarm_c_codec,
+-    stream_id_to_bytes,
+-    write_frame,
+-    write_frame_prepacked,
+-)
+ from miles.utils.misc import NodeProbeMixin
+
+ logger = logging.getLogger(__name__)
+
+-_GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
+-_GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
+-# Must match sglang_tpu.rl.weight_sync.tpu_sync_receiver._MIN_TP_SHARD_BYTES.
+-_MIN_TP_SHARD_BYTES = 1024 * 1024
+ _UNSUPPORTED_QUANT_DTYPES = tuple(
+     dt
+     for name in ("float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz")
+     if (dt := getattr(torch, name, None)) is not None  # config-access-exempt: runtime torch dtype probe
+ )
+
+-_MAX_REG_BODY_BYTES = 1 << 20
+ _SMALL_GATHER_MAX_BYTES = 1 << 20
+-_DEFAULT_ENC_WORKERS = int(os.environ.get("TPU_DELTA_ENCODE_WORKERS") or str(min(16, NUM_WORKERS)))
+-_DEFAULT_INFLIGHT = int(os.environ.get("TPU_DELTA_INFLIGHT") or str(max(_DEFAULT_ENC_WORKERS * 2, 32)))
+ _PROF_KEYS = (
+     "pre_sync_s",
+     "shard_meta_s",
+@@ -159,9 +140,6 @@ _PROF_KEYS = (
+ _WS_D2H_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+ _TOWER_KEY_PARTS = ("visual", "audio")
+ _DEFAULT_WS_CHUNK_BYTES = 4 << 30
+-_EXPERT_LAYOUT_ROW_MAJOR = "row_major"
+-_EXPERT_LAYOUT_TILED = "tiled_8x128_2x1"
+-_VALID_EXPERT_LAYOUTS = (_EXPERT_LAYOUT_ROW_MAJOR, _EXPERT_LAYOUT_TILED)
+ _TILED_EXPERT_ORDER = [2, 1, 0]
+ _TILED_EXPERT_TILES = [[8, 128], [2, 1]]
+ _PRETILED_DMA_MAX_INFLIGHT = 1 << 30
+@@ -200,17 +178,6 @@ def _is_tower_key(name: str) -> bool:
+     return any(part in _TOWER_KEY_PARTS for part in name.split(".")[:-1])
+
+
+-def _env_flag(name: str) -> bool:
+-    return os.environ.get(name, "0") == "1"
+-
+-
+-def _env_flag_default(name: str, default: bool) -> bool:
+-    raw = os.environ.get(name)
+-    if raw is None or raw.strip() == "":
+-        return default
+-    return raw.strip() == "1"
+-
+-
+ def _parse_raw_d2h_mode() -> int:
+     raw = os.environ.get("TPU_DELTA_RAW_D2H", "0").strip() or "0"
+     if raw not in ("0", "1", "2"):
+@@ -339,215 +306,6 @@ def _make_d2h_probe(dtype: torch.dtype, shape: tuple[int, ...]) -> tuple[torch.T
+     return probe.view(shape).contiguous(), nbytes // 4
+
+
+-def _env_opt_positive_int(name: str) -> int | None:
+-    raw = os.environ.get(name, "").strip()
+-    if not raw:
+-        return None
+-    value = int(raw)
+-    if value <= 0:
+-        raise ValueError(f"[tpu-delta] {name} must be a positive integer, got {raw!r}")
+-    return value
+-
+-
+-def _env_nonneg_int(name: str, default: int = 0) -> int:
+-    raw = os.environ.get(name, "").strip()
+-    if not raw:
+-        return default
+-    value = int(raw)
+-    if value < 0:
+-        raise ValueError(f"[tpu-delta] {name} must be a non-negative integer, got {raw!r}")
+-    return value
+-
+-
+-_MPOL_PREFERRED = 1
+-_SYS_SET_MEMPOLICY_BY_ARCH = {
+-    "x86_64": 238,
+-    "amd64": 238,
+-    "aarch64": 237,
+-    "arm64": 237,
+-}
+-_NUMA_TLS = threading.local()
+-
+-
+-class _NumaPinConfig:
+-    __slots__ = ("node", "node_cpus", "enc_cpus", "phys_only")
+-
+-    def __init__(self, node: int, node_cpus: frozenset[int], enc_cpus: frozenset[int], phys_only: bool) -> None:
+-        self.node = node
+-        self.node_cpus = node_cpus
+-        self.enc_cpus = enc_cpus
+-        self.phys_only = phys_only
+-
+-
+-def _parse_cpulist(spec: str) -> list[int]:
+-    cpus: list[int] = []
+-    for part in spec.strip().split(","):
+-        part = part.strip()
+-        if not part:
+-            continue
+-        if "-" in part:
+-            lo_s, hi_s = part.split("-", 1)
+-            lo, hi = int(lo_s), int(hi_s)
+-            if hi < lo:
+-                raise ValueError(f"[tpu-delta-numa] invalid cpulist range {part!r}")
+-            cpus.extend(range(lo, hi + 1))
+-        else:
+-            cpus.append(int(part))
+-    return sorted(set(cpus))
+-
+-
+-def _discover_numa_nodes(sys_node_root: str = "/sys/devices/system/node") -> list[int]:
+-    online_path = os.path.join(sys_node_root, "online")
+-    if os.path.exists(online_path):
+-        with open(online_path, encoding="utf-8") as f:
+-            nodes = _parse_cpulist(f.read())
+-        if nodes:
+-            return nodes
+-    if os.path.isdir(sys_node_root):
+-        found = [int(name[4:]) for name in os.listdir(sys_node_root) if name.startswith("node") and name[4:].isdigit()]
+-        if found:
+-            return sorted(found)
+-    return []
+-
+-
+-def _select_physical_cpus(cpus: frozenset[int], sys_cpu_root: str = "/sys/devices/system/cpu") -> frozenset[int]:
+-    seen_groups: set[tuple[int, ...]] = set()
+-    phys: list[int] = []
+-    for cpu in sorted(cpus):
+-        sib_path = os.path.join(sys_cpu_root, f"cpu{cpu}", "topology", "thread_siblings_list")
+-        try:
+-            with open(sib_path, encoding="utf-8") as f:
+-                sibs = tuple(_parse_cpulist(f.read()))
+-        except OSError:
+-            return cpus
+-        if not sibs:
+-            return cpus
+-        if sibs not in seen_groups:
+-            seen_groups.add(sibs)
+-            phys.append(cpu)
+-    return frozenset(phys) if phys else cpus
+-
+-
+-def _resolve_numa_node(rank: int) -> tuple[int, int, int]:
+-    """Return ``(node, local_rank, local_world_size)`` for ``rank``."""
+-    raw_map = os.environ.get("TPU_DELTA_NUMA_MAP", "").strip()
+-    if raw_map:
+-        node_map = [int(x.strip()) for x in raw_map.split(",") if x.strip()]
+-        if not node_map or any(n < 0 for n in node_map):
+-            raise ValueError(f"[tpu-delta-numa] invalid TPU_DELTA_NUMA_MAP={raw_map!r}")
+-        local_world = len(node_map)
+-        raw_lr = os.environ.get("LOCAL_RANK", "").strip()
+-        local_rank = int(raw_lr) if raw_lr else (rank % local_world)
+-        if not 0 <= local_rank < local_world:
+-            raise ValueError(
+-                f"[tpu-delta-numa] local_rank={local_rank} out of bounds for TPU_DELTA_NUMA_MAP len={local_world}"
+-            )
+-        return node_map[local_rank], local_rank, local_world
+-    nodes = _discover_numa_nodes()
+-    if not nodes:
+-        raise RuntimeError("[tpu-delta-numa] no NUMA nodes found under /sys/devices/system/node")
+-    local_world = _env_opt_positive_int("LOCAL_WORLD_SIZE") or 8
+-    raw_lr = os.environ.get("LOCAL_RANK", "").strip()
+-    local_rank = int(raw_lr) if raw_lr else (rank % local_world)
+-    if local_rank < 0:
+-        raise ValueError(f"[tpu-delta-numa] invalid local_rank={local_rank}")
+-    local_idx = local_rank % local_world
+-    node_idx = min((local_idx * len(nodes)) // local_world, len(nodes) - 1)
+-    return nodes[node_idx], local_rank, local_world
+-
+-
+-def _build_numa_pin_config(rank: int, enc_workers: int) -> tuple[_NumaPinConfig, int, int] | None:
+-    if not _env_flag("TPU_DELTA_NUMA_PIN"):
+-        return None
+-    node, local_rank, local_world = _resolve_numa_node(rank)
+-    cpulist_path = f"/sys/devices/system/node/node{node}/cpulist"
+-    with open(cpulist_path, encoding="utf-8") as f:
+-        raw_cpus = frozenset(_parse_cpulist(f.read()))
+-    if hasattr(os, "sched_getaffinity"):  # config-access-exempt: Linux-only affinity API absent on macOS dev hosts
+-        allowed = os.sched_getaffinity(0)
+-        node_cpus = raw_cpus & allowed
+-    else:
+-        node_cpus = raw_cpus
+-    if not node_cpus:
+-        raise RuntimeError(f"[tpu-delta-numa] NUMA node {node} has no allowed CPUs (raw={len(raw_cpus)})")
+-    phys_cpus = _select_physical_cpus(node_cpus)
+-    phys_only = len(phys_cpus) >= max(1, enc_workers)
+-    enc_cpus = phys_cpus if phys_only else node_cpus
+-    return (
+-        _NumaPinConfig(node=node, node_cpus=node_cpus, enc_cpus=enc_cpus, phys_only=phys_only),
+-        local_rank,
+-        local_world,
+-    )
+-
+-
+-def _set_mempolicy_preferred(node: int) -> tuple[bool, str]:
+-    """Best-effort per-thread ``set_mempolicy(MPOL_PREFERRED, {node})`` (fail-soft if blocked)."""
+-    if os.uname().sysname != "Linux":
+-        return False, f"unsupported_os:{os.uname().sysname}"
+-    word_bits = ctypes.sizeof(ctypes.c_ulong) * 8
+-    n_words = (node // word_bits) + 1
+-    mask = (ctypes.c_ulong * n_words)()
+-    mask[node // word_bits] = 1 << (node % word_bits)
+-    maxnode = ctypes.c_ulong(n_words * word_bits + 1)
+-    try:
+-        libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+-        ctypes.set_errno(0)
+-        rc = libnuma.set_mempolicy(_MPOL_PREFERRED, mask, maxnode)
+-        if rc == 0:
+-            return True, "libnuma"
+-        err = ctypes.get_errno()
+-        return False, f"libnuma_errno={err}({os.strerror(err)})"
+-    except OSError:
+-        pass
+-    arch = platform.machine().lower()
+-    sys_nr = _SYS_SET_MEMPOLICY_BY_ARCH.get(arch)
+-    if sys_nr is None:
+-        return False, f"unsupported_arch:{arch}"
+-    try:
+-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+-        ctypes.set_errno(0)
+-        rc = libc.syscall(ctypes.c_long(sys_nr), ctypes.c_int(_MPOL_PREFERRED), mask, maxnode)
+-        if rc == 0:
+-            return True, f"syscall({sys_nr})"
+-        err = ctypes.get_errno()
+-        return False, f"syscall_errno={err}({os.strerror(err)})"
+-    except OSError as exc:
+-        return False, f"libc_error:{exc}"
+-
+-
+-def _apply_numa_to_thread(cfg: _NumaPinConfig, is_encoder: bool) -> tuple[bool, bool, str]:
+-    """Apply NUMA CPU affinity and MPOL_PREFERRED to the calling thread once per config."""
+-    target_cpus = cfg.enc_cpus if is_encoder else cfg.node_cpus
+-    state = (cfg.node, target_cpus)
+-    prev = getattr(_NUMA_TLS, "applied", None)  # config-access-exempt: threading.local lazy slot initialization
+-    if prev == state:
+-        return True, True, "cached"
+-    aff_ok = False
+-    aff_detail = "unavailable"
+-    if hasattr(os, "sched_setaffinity"):  # config-access-exempt: Linux-only affinity API absent on macOS dev hosts
+-        try:
+-            os.sched_setaffinity(0, target_cpus)
+-            aff_ok = True
+-            aff_detail = "ok"
+-        except OSError as exc:
+-            aff_detail = f"errno={exc.errno}({exc.strerror})"
+-    mp_ok, mp_detail = _set_mempolicy_preferred(cfg.node)
+-    if aff_ok and mp_ok:
+-        _NUMA_TLS.applied = state
+-    return aff_ok, mp_ok, f"aff={aff_detail},mp={mp_detail}"
+-
+-
+-def _install_payload(target_version: int, timeout_s: float) -> dict[str, Any]:
+-    payload: dict[str, Any] = {
+-        "target_version": target_version,
+-        "timeout_s": timeout_s,
+-    }
+-    h2d_chunk_bytes = _env_opt_positive_int("TPU_DELTA_H2D_CHUNK_BYTES")
+-    if h2d_chunk_bytes is not None:
+-        payload["h2d_chunk_bytes"] = h2d_chunk_bytes
+-    return payload
+-
+-
+ def _new_prof_dict() -> dict[str, float]:
+     return {k: 0.0 for k in _PROF_KEYS}
+
+@@ -560,45 +318,6 @@ def _d2h_bucket_key(name: str, global_shape: list[int]) -> str:
+     return "d2h_other_s"
+
+
+-def _replicated_owner(name: str, world_size: int) -> int:
+-    """Deterministically spread unsharded/replicated tensors across trainer ranks."""
+-    return (zlib.crc32(name.encode("utf-8")) & 0xFFFFFFFF) % world_size
+-
+-
+-_SliceKey = tuple[str, tuple[int, int, int] | None]
+-_EncodeKey = tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]
+-_EncodedShard = tuple[_EncodeKey, _SliceKey, np.ndarray, int, bytes | None, int, int]
+-
+-
+-def _is_grouped_expert(name: str, global_shape: list[int]) -> bool:
+-    ndim = len(global_shape)
+-    return (ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None) or (
+-        ndim == 2 and _GROUPED_EXPERT_BIAS_RE.search(name) is not None
+-    )
+-
+-
+-def _is_tp_sharded_non_expert(
+-    name: str,
+-    global_shape: list[int],
+-    dtype_nbytes: int,
+-    tp_size: int,
+-) -> bool:
+-    return (
+-        not _is_grouped_expert(name, global_shape)
+-        and tp_size > 1
+-        and len(global_shape) >= 1
+-        and global_shape[0] % tp_size == 0
+-        and math.prod(global_shape) * dtype_nbytes >= _MIN_TP_SHARD_BYTES
+-    )
+-
+-
+-def _require_non_bool_int(body: dict[str, Any], field: str, *, min_value: int = 0) -> int:
+-    value = body.get(field)
+-    if type(value) is not int or value < min_value:
+-        raise ValueError(f"[tpu-delta] registration field {field!r} must be an int >= {min_value}, got {value!r}")
+-    return value
+-
+-
+ class _EngineSession:
+     """One weight-update session owned by UpdateWeightTpuDelta when return-after-d2h is enabled."""
+
+@@ -610,328 +329,6 @@ class _EngineSession:
+         self.abandoned = False
+
+
+-class _RegistryHTTPServer(ThreadingHTTPServer):
+-    daemon_threads = True
+-    # Avoid Python <3.15's default listen backlog of 5 dropping /bg_done bursts at large trainer counts.
+-    request_queue_size = max(socket.SOMAXCONN, 1024)
+-
+-
+-def _parse_host_port(addr: str) -> tuple[str, int]:
+-    """Parse ``host:port`` or ``[ipv6]:port`` with strict decimal port bounds."""
+-    if not isinstance(addr, str) or ":" not in addr:
+-        raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+-    if addr.startswith("["):
+-        end_bracket = addr.find("]:")
+-        if end_bracket < 0:
+-            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+-        host = addr[1:end_bracket]
+-        port_s = addr[end_bracket + 2 :]
+-    else:
+-        host, port_s = addr.rsplit(":", 1)
+-        if ":" in host:
+-            raise ValueError(f"[tpu-delta] invalid data_addr={addr!r}")
+-    if not host or host.strip() != host or any(ch.isspace() or ch in "[]" for ch in host):
+-        raise ValueError(f"[tpu-delta] invalid host in data_addr={addr!r}")
+-    if not port_s.isascii() or not port_s.isdigit():
+-        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+-    port = int(port_s)
+-    if not 1 <= port <= 65535:
+-        raise ValueError(f"[tpu-delta] invalid port in data_addr={addr!r}")
+-    return host, port
+-
+-
+-def _format_host_port(host: str, port: int) -> str:
+-    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+-
+-
+-def _post_bg_json(
+-    controller_address: str,
+-    path: str,
+-    payload: dict[str, Any],
+-    *,
+-    timeout_s: float,
+-    max_attempts: int = 5,
+-) -> dict[str, Any]:
+-    url = f"http://{controller_address}{path}"
+-    data = json.dumps(payload).encode("utf-8")
+-    deadline = time.monotonic() + timeout_s
+-    last_exc: BaseException | None = None
+-    for attempt in range(max_attempts):
+-        remaining = deadline - time.monotonic()
+-        if remaining <= 0:
+-            break
+-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+-        try:
+-            with urllib.request.urlopen(req, timeout=remaining) as resp:
+-                raw = resp.read()
+-                if resp.status != 200:
+-                    raise RuntimeError(f"[tpu-delta] POST {url} returned HTTP {resp.status}")
+-                return json.loads(raw.decode("utf-8")) if raw else {}
+-        except urllib.error.HTTPError:
+-            raise
+-        except (OSError, TimeoutError, urllib.error.URLError) as exc:
+-            last_exc = exc
+-            remaining = deadline - time.monotonic()
+-            if attempt + 1 >= max_attempts or remaining <= 0:
+-                break
+-            delay = min(2.0, 0.1 * (2**attempt)) + random.uniform(0.0, 0.1)
+-            time.sleep(min(delay, remaining))
+-    if last_exc is not None:
+-        raise last_exc
+-    raise TimeoutError(f"[tpu-delta] POST {url} timed out after {timeout_s}s")
+-
+-
+-class _RegistrationServer:
+-    """Rank-0 HTTP registry where rollout TP/EP ranks register and background senders report completion."""
+-
+-    def __init__(self, bind_ip: str, *, stream_id: str) -> None:
+-        self._server: ThreadingHTTPServer | None = None
+-        self._thread: threading.Thread | None = None
+-        self._stream_id = stream_id
+-        self._lock = threading.Lock()
+-        self._bg_cond = threading.Condition(self._lock)
+-        self._closing = False
+-        self._endpoints: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
+-        self._errors: dict[str, ValueError] = {}
+-        self._bg_done: dict[int, dict[int, tuple[bool, str | None]]] = defaultdict(dict)
+-        registry_ref = weakref.ref(self)
+-
+-        class _Handler(BaseHTTPRequestHandler):
+-            def do_POST(self) -> None:  # noqa: N802
+-                if self.path not in ("/register", "/bg_done"):
+-                    self.send_response(404)
+-                    self.end_headers()
+-                    return
+-                registry = registry_ref()
+-                if registry is None:
+-                    self.send_response(503)
+-                    self.end_headers()
+-                    return
+-                authenticated = False
+-                job_key = "__unknown__"
+-                try:
+-                    raw_len = self.headers.get("Content-Length", "")
+-                    length = int(raw_len)
+-                    if not 0 <= length <= _MAX_REG_BODY_BYTES:
+-                        raise ValueError(f"[tpu-delta] invalid Content-Length={length}")
+-                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+-                    if not isinstance(body, dict):
+-                        raise ValueError("[tpu-delta] registration body must be a JSON object")
+-                    registry._verify_stream_id(body)
+-                    authenticated = True
+-                    if self.path == "/register":
+-                        raw_job = body.get("job_name")
+-                        if isinstance(raw_job, str) and raw_job:
+-                            job_key = raw_job
+-                        registry.record(body)
+-                    elif self.path == "/bg_done":
+-                        registry.record_bg_done(body)
+-                except ValueError as exc:
+-                    # Only authenticated /register errors abort wait_for_engines(); stray POSTs return 400.
+-                    if authenticated and self.path == "/register":
+-                        registry._set_error(job_key, exc)
+-                    self.send_response(400)
+-                    self.end_headers()
+-                    self.wfile.write(str(exc).encode("utf-8"))
+-                    return
+-                self.send_response(200)
+-                self.end_headers()
+-
+-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+-                return
+-
+-        bind_host = bind_ip.strip("[]")
+-        server_cls = (
+-            type("_IPv6RegistryHTTPServer", (_RegistryHTTPServer,), {"address_family": socket.AF_INET6})
+-            if ":" in bind_host
+-            else _RegistryHTTPServer
+-        )
+-        self._server = server_cls((bind_host, 0), _Handler)
+-        host, port = self._server.server_address[:2]
+-        self.address = _format_host_port(host, port)
+-        self._thread = threading.Thread(target=self._server.serve_forever, name="tpu-delta-registry", daemon=True)
+-        self._thread.start()
+-
+-    def _verify_stream_id(self, body: dict[str, Any]) -> None:
+-        raw_sid = body.get("stream_id")
+-        if not isinstance(raw_sid, str) or not hmac.compare_digest(
+-            raw_sid.encode("utf-8", "surrogatepass"),
+-            self._stream_id.encode("utf-8", "surrogatepass"),
+-        ):
+-            raise ValueError("[tpu-delta] registration stream_id mismatch")
+-
+-    def _set_error(self, job_name: str, exc: ValueError) -> None:
+-        with self._lock:
+-            self._errors.setdefault(job_name, exc)
+-
+-    def record(self, body: dict[str, Any]) -> None:
+-        self._verify_stream_id(body)
+-        job_name = body.get("job_name")
+-        data_addr = body.get("data_addr")
+-        if not isinstance(job_name, str) or not job_name:
+-            raise ValueError(f"[tpu-delta] invalid registration job_name={job_name!r}")
+-        _parse_host_port(data_addr)
+-        tp_size = _require_non_bool_int(body, "tp_size", min_value=1)
+-        tp_rank = _require_non_bool_int(body, "tp_rank", min_value=0)
+-        ep_size = _require_non_bool_int(body, "ep_size", min_value=1)
+-        ep_rank = _require_non_bool_int(body, "ep_rank", min_value=0)
+-        tp_shard_non_expert = body.get("tp_shard_non_expert", False)
+-        if not isinstance(tp_shard_non_expert, bool):
+-            raise ValueError(
+-                f"[tpu-delta] registration field 'tp_shard_non_expert' must be a bool, got {tp_shard_non_expert!r}"
+-            )
+-        supports_relay = body.get("supports_relay", False)
+-        if not isinstance(supports_relay, bool):
+-            raise ValueError(f"[tpu-delta] registration field 'supports_relay' must be a bool, got {supports_relay!r}")
+-        expert_layout = body.get("expert_layout", _EXPERT_LAYOUT_ROW_MAJOR)
+-        if not isinstance(expert_layout, str) or expert_layout not in _VALID_EXPERT_LAYOUTS:
+-            raise ValueError(
+-                f"[tpu-delta] registration field 'expert_layout' must be one of {_VALID_EXPERT_LAYOUTS}, "
+-                f"got {expert_layout!r}"
+-            )
+-        if tp_rank >= tp_size:
+-            raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
+-        if ep_rank >= ep_size:
+-            raise ValueError(f"[tpu-delta] invalid ep_rank={ep_rank} for ep_size={ep_size} in {job_name}")
+-        entry = {
+-            "data_addr": data_addr,
+-            "tp_rank": tp_rank,
+-            "tp_size": tp_size,
+-            "ep_rank": ep_rank,
+-            "ep_size": ep_size,
+-            "tp_shard_non_expert": tp_shard_non_expert,
+-            "supports_relay": supports_relay,
+-            "expert_layout": expert_layout,
+-        }
+-        with self._lock:
+-            existing = self._endpoints[job_name].get(tp_rank)
+-            if existing is not None and existing != entry:
+-                raise ValueError(
+-                    f"[tpu-delta] conflicting re-registration for {job_name} tp_rank={tp_rank}: "
+-                    f"existing={existing} new={entry}"
+-                )
+-            if ep_size > 1:
+-                for other_tp, other in self._endpoints[job_name].items():
+-                    if other_tp != tp_rank and other["ep_rank"] == ep_rank:
+-                        raise ValueError(
+-                            f"[tpu-delta] duplicate ep_rank={ep_rank} in {job_name} (tp_rank {other_tp} and {tp_rank})"
+-                        )
+-            self._endpoints[job_name][tp_rank] = entry
+-
+-    def wait_for_engines(
+-        self,
+-        expected_tp_sizes: dict[str, int],
+-        *,
+-        timeout_s: float,
+-    ) -> dict[str, list[dict[str, Any]]]:
+-        deadline = time.perf_counter() + timeout_s
+-        while True:
+-            with self._lock:
+-                for job in expected_tp_sizes:
+-                    if job in self._errors:
+-                        raise self._errors[job]
+-                if "__unknown__" in self._errors:
+-                    raise self._errors.pop("__unknown__")
+-                for job, expected_tp in expected_tp_sizes.items():
+-                    entries = self._endpoints.get(job, {})
+-                    for tp_rank, entry in entries.items():
+-                        if entry["tp_size"] != expected_tp:
+-                            raise ValueError(
+-                                f"[tpu-delta] job {job} tp_rank={tp_rank} registered tp_size={entry['tp_size']}, "
+-                                f"expected {expected_tp}"
+-                            )
+-                missing = [
+-                    job
+-                    for job, expected_tp in expected_tp_sizes.items()
+-                    if set(self._endpoints.get(job, {}).keys()) != set(range(expected_tp))
+-                ]
+-                if not missing:
+-                    return {
+-                        job: [self._endpoints[job][r] for r in range(expected_tp)]
+-                        for job, expected_tp in expected_tp_sizes.items()
+-                    }
+-            if time.perf_counter() > deadline:
+-                raise TimeoutError(f"[tpu-delta] rollout endpoints failed to register in {timeout_s}s: {missing}")
+-            time.sleep(0.05)
+-
+-    def record_bg_done(self, body: dict[str, Any]) -> None:
+-        self._verify_stream_id(body)
+-        bg_sync_id = _require_non_bool_int(body, "bg_sync_id", min_value=1)
+-        _require_non_bool_int(body, "target_version", min_value=1)
+-        rank = _require_non_bool_int(body, "rank", min_value=0)
+-        ok = body.get("ok")
+-        if not isinstance(ok, bool):
+-            raise ValueError(f"[tpu-delta] bg_done field 'ok' must be a bool, got {ok!r}")
+-        error = body.get("error")
+-        if error is not None and not isinstance(error, str):
+-            raise ValueError(f"[tpu-delta] bg_done field 'error' must be str or None, got {error!r}")
+-        entry = (ok, error)
+-        with self._lock:
+-            existing = self._bg_done[bg_sync_id].get(rank)
+-            if existing is not None and existing != entry:
+-                raise ValueError(
+-                    f"[tpu-delta] conflicting bg_done for bg_sync_id={bg_sync_id} rank={rank}: "
+-                    f"existing={existing} new={entry}"
+-                )
+-            self._bg_done[bg_sync_id][rank] = entry
+-            self._bg_cond.notify_all()
+-
+-    def wait_for_bg_done(
+-        self,
+-        bg_sync_id: int,
+-        expected_ranks: set[int],
+-        *,
+-        timeout_s: float,
+-        target_version: int | None = None,
+-    ) -> None:
+-        label = f"v={target_version}" if target_version is not None else f"bg_sync_id={bg_sync_id}"
+-        deadline = time.monotonic() + timeout_s
+-        with self._lock:
+-            while True:
+-                reports = self._bg_done.get(bg_sync_id, {})
+-                for r, (ok, err) in reports.items():
+-                    if not ok:
+-                        raise RuntimeError(f"[tpu-delta] background sender rank {r} failed for {label}: {err}")
+-                if reports.keys() >= expected_ranks:
+-                    return
+-                if self._closing:
+-                    raise RuntimeError(f"[tpu-delta] registry closed while waiting for bg_done {label}")
+-                rem = deadline - time.monotonic()
+-                if rem <= 0:
+-                    missing = sorted(expected_ranks - reports.keys())
+-                    raise TimeoutError(
+-                        f"[tpu-delta] timed out after {timeout_s}s waiting for bg_done {label} "
+-                        f"from ranks {missing[:8]}"
+-                    )
+-                self._bg_cond.wait(timeout=rem)
+-
+-    def clear_bg_sync(self, bg_sync_id: int) -> None:
+-        with self._lock:
+-            self._bg_done.pop(bg_sync_id, None)
+-
+-    def drop_job(self, job_name: str) -> None:
+-        with self._lock:
+-            self._endpoints.pop(job_name, None)
+-            self._errors.pop(job_name, None)
+-
+-    def shutdown(self) -> None:
+-        with self._lock:
+-            self._closing = True
+-            self._bg_cond.notify_all()
+-        server, self._server = self._server, None
+-        if server is None:
+-            return
+-        if threading.current_thread() is not self._thread:
+-            try:
+-                server.shutdown()
+-            except Exception:
+-                pass
+-        try:
+-            server.server_close()
+-        except Exception:
+-            pass
+-
+-
+ def _owns_shard(tensor: DTensor) -> bool:
+     """Select one copy of each shard, independent of mesh dimension order and global rank order."""
+     coordinate = tensor.device_mesh.get_coordinate()
+@@ -943,230 +340,6 @@ def _owns_shard(tensor: DTensor) -> bool:
+     )
+
+
+-def _route_dim0_target(
+-    *,
+-    name: str,
+-    local_tensor: torch.Tensor,
+-    block: _ShardBlock | None,
+-    global_shape: list[int],
+-    ep: dict[str, Any],
+-    size_key: str,
+-    rank_key: str,
+-    label: str,
+-) -> tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+-    if block is not None and block.dim != 0:
+-        raise ValueError(
+-            f"[tpu-delta] {label} {name!r} is sharded on dim={block.dim}, "
+-            f"but {size_key} rollout receivers require dim=0 sharding"
+-        )
+-    group_size = int(ep[size_key])
+-    group_rank = int(ep[rank_key])
+-    if global_shape[0] % group_size != 0:
+-        raise ValueError(
+-            f"[tpu-delta] {label} {name!r} dim 0 = {global_shape[0]} not divisible by {size_key} = {group_size}"
+-        )
+-    src_len = int(local_tensor.shape[0])
+-    src_lo = 0 if block is None else block.index * src_len
+-    src_hi = src_lo + src_len
+-    dst_len = global_shape[0] // group_size
+-    dst_lo = group_rank * dst_len
+-    dst_hi = dst_lo + dst_len
+-    ov_lo = max(src_lo, dst_lo)
+-    ov_hi = min(src_hi, dst_hi)
+-    if ov_lo >= ov_hi:
+-        return None
+-    ov_len = ov_hi - ov_lo
+-    src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
+-    dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
+-    return (ep["data_addr"], src_slice, dst_slice)
+-
+-
+-def _route_shard(
+-    *,
+-    name: str,
+-    local_tensor: torch.Tensor,
+-    block: _ShardBlock | None,
+-    global_shape: list[int],
+-    rank: int,
+-    endpoints: Sequence[dict[str, Any]],
+-    world_size: int = 1,
+-) -> list[tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None]]:
+-    """Return ``(data_addr, src_dim0_slice, dst_slice)`` targets for this rank's shard."""
+-    if (
+-        local_tensor.is_meta
+-        or (block is None and rank != _replicated_owner(name, world_size))
+-        or local_tensor.numel() == 0
+-    ):
+-        return []
+-    grouped = _is_grouped_expert(name, global_shape)
+-    replicated_dst = (
+-        None
+-        if block is None
+-        else (block.dim, block.index * int(local_tensor.shape[block.dim]), int(local_tensor.shape[block.dim]))
+-    )
+-    dtype_nbytes = local_tensor.element_size()
+-    routes = []
+-    for ep in endpoints:
+-        if grouped and int(ep["ep_size"]) > 1:
+-            target = _route_dim0_target(
+-                name=name,
+-                local_tensor=local_tensor,
+-                block=block,
+-                global_shape=global_shape,
+-                ep=ep,
+-                size_key="ep_size",
+-                rank_key="ep_rank",
+-                label="grouped expert tensor",
+-            )
+-            if target is not None:
+-                routes.append(target)
+-        elif ep["tp_shard_non_expert"] and _is_tp_sharded_non_expert(
+-            name, global_shape, dtype_nbytes, int(ep["tp_size"])
+-        ):
+-            target = _route_dim0_target(
+-                name=name,
+-                local_tensor=local_tensor,
+-                block=block,
+-                global_shape=global_shape,
+-                ep=ep,
+-                size_key="tp_size",
+-                rank_key="tp_rank",
+-                label="TP-sharded non-expert tensor",
+-            )
+-            if target is not None:
+-                routes.append(target)
+-        else:
+-            routes.append((ep["data_addr"], None, replicated_dst))
+-    return routes
+-
+-
+-def _slice_to_u8(tensor: torch.Tensor, src_slice: tuple[int, int, int] | None) -> np.ndarray:
+-    view = tensor if src_slice is None else tensor.narrow(*src_slice)
+-    contig = view.contiguous()
+-    # Keep an owned copy so previous-step snapshots never alias reusable staging buffers.
+-    return contig.reshape(-1).view(torch.uint8).numpy().copy()
+-
+-
+-def _view_bf16_strided_args(view: torch.Tensor) -> tuple[torch.Tensor, int, int, int, int]:
+-    """Return ``(keepalive_tensor, base_ptr, n_rows, row_elems, row_stride_bytes)`` without unnecessary copy."""
+-    if view.is_contiguous():
+-        row_elems = int(view.numel())
+-        return view, view.data_ptr(), 1, row_elems, row_elems * 2
+-    if view.ndim == 2 and view.stride(1) == 1 and view.stride(0) >= view.shape[1]:
+-        return view, view.data_ptr(), int(view.shape[0]), int(view.shape[1]), int(view.stride(0)) * 2
+-    if (
+-        view.ndim == 3
+-        and view.stride(2) == 1
+-        and view.stride(1) == view.shape[2]
+-        and view.stride(0) >= view.shape[1] * view.shape[2]
+-    ):
+-        row_elems = int(view.shape[1]) * int(view.shape[2])
+-        return view, view.data_ptr(), int(view.shape[0]), row_elems, int(view.stride(0)) * 2
+-    contig = view.contiguous()
+-    row_elems = int(contig.numel())
+-    return contig, contig.data_ptr(), 1, row_elems, row_elems * 2
+-
+-
+-def _encode_one_task(
+-    *,
+-    name: str,
+-    dtype_name: str,
+-    global_shape: list[int],
+-    local_tensor: torch.Tensor,
+-    src_slice: tuple[int, int, int] | None,
+-    dst_slice: tuple[int, int, int] | None,
+-    old_u8: np.ndarray | None,
+-    is_full: bool,
+-    skip_unchanged_copy: bool = False,
+-    fused_encode: bool = False,
+-    prof: bool = False,
+-) -> tuple[
+-    _SliceKey, np.ndarray, int, bytes | None, int, int, tuple[float, float, float, float, float, float, str] | None
+-]:
+-    """Encode one unique ``(name, src_slice)`` chunk without eagerly copying ``FULL_RAW`` payloads."""
+-    if (
+-        fused_encode
+-        and not is_full
+-        and old_u8 is not None
+-        and old_u8.flags.writeable
+-        and local_tensor.dtype == torch.bfloat16
+-        and local_tensor.device.type == "cpu"
+-        and dtype_name.removeprefix("torch.") == "bfloat16"
+-    ):
+-        t0 = time.perf_counter() if prof else 0.0
+-        view = local_tensor if src_slice is None else local_tensor.narrow(*src_slice)
+-        keepalive, base_ptr, n_rows, row_elems, row_stride_bytes = _view_bf16_strided_args(view)
+-        t_prep = time.perf_counter() if prof else 0.0
+-        nbytes = n_rows * row_elems * 2
+-        prof_times = [0.0, 0.0, 0.0] if prof else None
+-        fused_used = False
+-        try:
+-            encoding, body = encode_gap_byteplane_zstd_fused_ptr(
+-                old_u8,
+-                base_ptr,
+-                n_rows=n_rows,
+-                row_elems=row_elems,
+-                new_row_stride_bytes=row_stride_bytes,
+-                dtype_name=dtype_name,
+-                update_old=True,
+-                allow_empty_raw=True,
+-                prof_times=prof_times,
+-            )
+-            fused_used = True
+-        except RuntimeError:
+-            # C codec unavailable (no mutation happened); fall through to non-fused path.
+-            fused_used = False
+-        if fused_used:
+-            del keepalive
+-            t_after = time.perf_counter() if prof else 0.0
+-            sl_s = (t_prep - t0) if prof else 0.0
+-            de_s, zc_s, su_s = prof_times if prof_times is not None else (0.0, 0.0, 0.0)
+-            co_s = (t_after - t_prep) if prof else 0.0
+-            if encoding == ENCODING_UNCHANGED:
+-                enc_prof = (sl_s, co_s, de_s, zc_s, su_s, 0.0, "unchanged") if prof else None
+-                return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, nbytes, enc_prof
+-            if encoding == ENCODING_FULL_RAW:
+-                # old_u8 was updated in place to match the new tensor bytes.
+-                checksum = adler32_u32(old_u8)
+-                enc_prof = (sl_s, co_s, de_s, zc_s, su_s, time.perf_counter() - t_after, "full_raw") if prof else None
+-                return (name, src_slice), old_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
+-            checksum = adler32_u32(body)
+-            enc_prof = (sl_s, co_s, de_s, zc_s, su_s, time.perf_counter() - t_after, "delta") if prof else None
+-            return (name, src_slice), old_u8, encoding, body, checksum, nbytes, enc_prof
+-
+-    if skip_unchanged_copy and not is_full and old_u8 is not None:
+-        t0 = time.perf_counter() if prof else 0.0
+-        view = local_tensor if src_slice is None else local_tensor.narrow(*src_slice)
+-        if view.is_contiguous():
+-            view_u8 = view.reshape(-1).view(torch.uint8).numpy()
+-            if is_equal_u8(old_u8, view_u8):
+-                # Return old_u8 (owned snapshot), never view_u8 which aliases reusable _d2h_buffers.
+-                enc_prof = (0.0, time.perf_counter() - t0, 0.0, 0.0, 0.0, 0.0, "unchanged") if prof else None
+-                return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, int(view_u8.size), enc_prof
+-
+-    t0 = time.perf_counter() if prof else 0.0
+-    new_u8 = _slice_to_u8(local_tensor, src_slice)
+-    t1 = time.perf_counter() if prof else 0.0
+-    nbytes = int(new_u8.size)
+-    if is_full or old_u8 is None:
+-        # Defer FULL_RAW payload framing to _send_shards so peak DRAM avoids duplicating every shard.
+-        checksum = adler32_u32(new_u8)
+-        enc_prof = (t1 - t0, 0.0, 0.0, 0.0, 0.0, time.perf_counter() - t1, "full_raw") if prof else None
+-        return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
+-    encoding, body = encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name=dtype_name, allow_empty_raw=True)
+-    t2 = time.perf_counter() if prof else 0.0
+-    if encoding == ENCODING_UNCHANGED:
+-        enc_prof = (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, 0.0, "unchanged") if prof else None
+-        return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, nbytes, enc_prof
+-    if encoding == ENCODING_FULL_RAW:
+-        checksum = adler32_u32(new_u8)
+-        enc_prof = (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, time.perf_counter() - t2, "full_raw") if prof else None
+-        return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
+-    checksum = adler32_u32(body)
+-    enc_prof = (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, time.perf_counter() - t2, "delta") if prof else None
+-    return (name, src_slice), new_u8, encoding, body, checksum, nbytes, enc_prof
+-
+-
+ class UpdateWeightTpuDelta(WeightTransferProtocol):
+     """Cross-slice BF16-to-BF16 delta weight transfer protocol (TBD1 v1 over TCP)."""
+
+@@ -1182,12 +355,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         self._selector = "all"
+         self._current_weight_version = 0
+         self._engine_tp_sizes: dict[str, int] = {}
+-        self._registrar: _RegistrationServer | None = None
+-        self._stream_id: str = uuid.uuid4().hex
+-        self._committed_version: int | None = None
+-        self._registered_cells: set[str] = set()
+-        self._endpoint_table: dict[str, list[dict[str, Any]]] = {}
+-        self._prev_slices: dict[_SliceKey, np.ndarray] = {}
++
++        self._sender: Sender | None = None
++        self._coordinator: Coordinator | None = None
+         self._d2h_buffers: dict[str, torch.Tensor] = {}
+         self._d2h_raw_buffers: dict[str, torch.Tensor] = {}
+         self._d2h_sources: list[torch.Tensor] = []
+@@ -1211,8 +381,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         self._raw_d2h_enabled = False
+         self._batch_transfer: Any = None
+         self._raw_d2h_warned: set[str] = set()
+-        self._conns: dict[str, socket.socket] = {}
+-        self._conns_lock = threading.Lock()
+         self._collected_weights: list[_LocalWeight] = []
+         self._seen_names: set[str] = set()
+         self._shard_meta_cache: dict[tuple[Any, ...], tuple[_ShardBlock | None, bool]] = {}
+@@ -1226,16 +394,37 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         self._bg_thread: threading.Thread | None = None
+         self._bg_cancel_event: threading.Event | None = None
+         self._bg_error: BaseException | None = None
+-        self._bg_new_snapshots: dict[_SliceKey, np.ndarray] | None = None
+-        self._bg_target_version: int | None = None
+-        self._bg_sync_id: int | None = None
+-        self._bg_sync_seq = 0
+-        self._bg_counts: tuple[int, int, int] = (0, 0, 0)
++
++        self._bg_plan: dict[str, Any] | None = None
++        self._bg_result: SendResult | None = None
+         self._bg_timings: dict[str, float] = {}
+         self._bg_prof: dict[str, float] | None = None
+         self._last_wait_prev_s = 0.0
+         self._numa_cfg: _NumaPinConfig | None = None
+-        self._sndbuf_logged = False
++
++    @property
++    def _committed_version(self) -> int | None:
++        return self._sender.committed_version if self._sender else None
++
++    @property
++    def _stream_id(self) -> str | None:
++        return self._sender.stream_id if self._sender else None
++
++    @property
++    def _prev_slices(self) -> dict[_SliceKey, np.ndarray]:
++        return self._sender.snapshots if self._sender else {}
++
++    @property
++    def _endpoint_table(self) -> dict[str, list[dict[str, Any]]]:
++        return self._coordinator.endpoints if self._coordinator else {}
++
++    @property
++    def _registered_cells(self) -> set[str]:
++        return set(self._endpoint_table)
++
++    @property
++    def _registrar(self) -> _RegistrationServer | None:
++        return self._coordinator.registrar if self._coordinator else None
+
+     @property
+     def include_checkpoint_towers(self) -> bool:
+@@ -1262,24 +451,24 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+
+     @classmethod
+     def validate_args(cls, args: Namespace) -> None:
+-        assert (
+-            args.train_backend == "torchtitan"
+-        ), "tpu-delta weight transfer is implemented for the torchtitan trainer only."
++        assert args.train_backend == "torchtitan", (
++            "tpu-delta weight transfer is implemented for the torchtitan trainer only."
++        )
+         assert not args.colocate, "tpu-delta requires separate trainer and rollout slices (drop --colocate)"
+         assert args.prefill_num_servers is None, "tpu-delta weight transfer does not support PD yet."
+         assert args.lora_rank <= 0, "tpu-delta does not support LoRA weight sync"
+-        assert (
+-            args.pipeline_model_parallel_size == 1
+-        ), "tpu-delta weight transfer does not support pipeline parallelism yet."
++        assert args.pipeline_model_parallel_size == 1, (
++            "tpu-delta weight transfer does not support pipeline parallelism yet."
++        )
+         assert not args.enable_mtp_training, "tpu-delta weight transfer does not support MTP yet."
+         if args.titan_fp8_recipe is not None:
+             raise ValueError(
+                 "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
+             )
+         if args.tpu_sync_return_after_d2h:
+-            assert (
+-                not args.log_inference_engine_weight_checksums
+-            ), "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
++            assert not args.log_inference_engine_weight_checksums, (
++                "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
++            )
+         if importlib.util.find_spec("zstandard") is None:
+             raise ImportError("tpu-delta requires the 'zstandard' package to be installed")
+
+@@ -1294,7 +483,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         selector: str,
+     ) -> None:
+         self.wait_pending_sync()
+-        self._reset_sync_state(reinit_engines=True)
++        self.invalidate_baseline()
+         self.rollout_engines = rollout_engines
+         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(self.args, rollout_engines, engine_cell_ids)
+         self.group_name = "miles-tpu-delta"
+@@ -1325,7 +514,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         self._iter_included_towers = True
+         self._agreed_include_towers = None
+         self._numa_cfg = None
+-        self._sndbuf_logged = False
+         if _env_flag("TPU_DELTA_NUMA_PIN"):
+             rank = dist.get_rank() if dist.is_initialized() else 0
+             try:
+@@ -1532,7 +720,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+     def shutdown(self) -> None:
+         if self._bg_cancel_event is not None:
+             self._bg_cancel_event.set()
+-        registrar, self._registrar = self._registrar, None
++
++        registrar = self._registrar
+         if registrar is not None:
+             registrar.shutdown()
+         thread = self._bg_thread
+@@ -1551,7 +740,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             self._pending_pretiled_d2h.clear()
+             self._pretiled_buffers.clear()
+             self._shutdown_ws_d2h()
+-            self._close_conns()
++
++            self._bg_plan = self._bg_result = None
++            self.invalidate_baseline()
+
+     def begin_sync(
+         self,
+@@ -1605,31 +796,34 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         if thread is not None:
+             thread.join()
+         err, self._bg_error = self._bg_error, None
+-        new_snapshots, self._bg_new_snapshots = self._bg_new_snapshots, None
+-        target_version, self._bg_target_version = self._bg_target_version, None
+-        bg_sync_id, self._bg_sync_id = self._bg_sync_id, None
+-        raw_bytes, wire_bytes, dirty_shards = self._bg_counts
+-        self._bg_counts = (0, 0, 0)
++
++        plan, self._bg_plan = self._bg_plan, None
++        result, self._bg_result = self._bg_result, None
+         timings, self._bg_timings = self._bg_timings, {}
+         bg_prof, self._bg_prof = self._bg_prof, None
+         try:
+             with agree_on_failure_context(context="[tpu-delta] background transfer"):
+                 if err is not None:
+                     raise err if isinstance(err, Exception) else RuntimeError(f"{type(err).__name__}: {err}") from err
+-            assert new_snapshots is not None and target_version is not None
+-            self._prev_slices = new_snapshots
+-            self._committed_version = target_version
++
++                if result is None or plan is None:
++                    raise RuntimeError("background transfer ended without a result")
++            assert result is not None and plan is not None
++            self._commit_transfer(plan, result)
++            target_version = plan["target_version"]
++            _, raw_bytes, wire_bytes, dirty_shards = result
+             counts = torch.tensor([raw_bytes, wire_bytes, dirty_shards], dtype=torch.int64)
+             dist.all_reduce(counts, group=get_gloo_group())
+             tot_raw, tot_wire, tot_dirty = counts.tolist()
+             dist.barrier(group=get_gloo_group())
+         except BaseException:
+-            self._reset_sync_state(reinit_engines=True)
++            self.invalidate_baseline()
+             raise
+         finally:
+             self._has_pending_sync = False
+-            if rank == 0 and self._registrar is not None and bg_sync_id is not None:
+-                self._registrar.clear_bg_sync(bg_sync_id)
++
++            if rank == 0 and self._registrar is not None and plan is not None:
++                self._registrar.clear_bg_sync(plan["bg_sync_id"])
+
+         wait_s = time.perf_counter() - t_wait0
+         self._last_wait_prev_s = wait_s
+@@ -2244,478 +1438,50 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                 continue
+             self._copy_owned_to_d2h(name, raw, block, global_shape)
+
+-    def _ensure_registrar(self) -> str:
+-        if self._registrar is None:
+-            self._registrar = _RegistrationServer(NodeProbeMixin._get_node_ip(), stream_id=self._stream_id)
+-        return self._registrar.address
+-
+-    def _close_conns(self) -> None:
+-        with self._conns_lock:
+-            socks = list(self._conns.values())
+-            self._conns.clear()
+-        for sock in socks:
+-            try:
+-                sock.close()
+-            except Exception:
+-                pass
++    def invalidate_baseline(self) -> None:
++        """Call on every rank after draining a transfer if publication is uncertain."""
++        if self._sender is not None:
++            self._sender.close()
++            self._sender = None
++        if self._coordinator is not None:
++            self._coordinator.close()
++            self._coordinator = None
++        self._agreed_include_towers = None
++        self._iter_included_towers = True
+
+-    def _reset_sync_state(self, *, reinit_engines: bool) -> None:
+-        self._committed_version = None
+-        self._prev_slices.clear()
+-        self._close_conns()
+-        if reinit_engines:
+-            self._registered_cells.clear()
+-            self._endpoint_table.clear()
+-            self._agreed_include_towers = None
+-            self._iter_included_towers = True
+-            self._stream_id = uuid.uuid4().hex
+-            # Recycle the registrar on re-init so stray bad POSTs cannot poison retries.
+-            registrar, self._registrar = self._registrar, None
+-            if registrar is not None:
+-                registrar.shutdown()
+-
+-    def _get_conn(self, data_addr: str) -> socket.socket:
+-        with self._conns_lock:
+-            sock = self._conns.get(data_addr)
+-        if sock is not None:
+-            return sock
+-        host, port = _parse_host_port(data_addr)
+-        new_sock = socket.create_connection((host, port), timeout=self.args.update_weight_engine_request_timeout)
+-        new_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+-        req_sndbuf = _env_opt_positive_int("TPU_DELTA_SO_SNDBUF")
+-        if req_sndbuf is not None:
+-            new_sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, req_sndbuf)
+-            if not self._sndbuf_logged:
+-                self._sndbuf_logged = True
+-                eff_sndbuf = new_sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+-                logger.info(
+-                    "[tpu-delta-numa] requested SO_SNDBUF=%d effective=%d (kernel doubles & caps at 2*wmem_max)",
+-                    req_sndbuf,
+-                    eff_sndbuf,
+-                )
+-        new_sock.settimeout(self.args.update_weight_engine_request_timeout)
+-        with self._conns_lock:
+-            existing = self._conns.get(data_addr)
+-            if existing is not None:
+-                stale = new_sock
+-                sock = existing
+-            else:
+-                self._conns[data_addr] = new_sock
+-                stale = None
+-                sock = new_sock
+-        if stale is not None:
+-            try:
+-                stale.close()
+-            except Exception:
+-                pass
+-        return sock
+-
+-    def _validate_endpoint_modes(self, endpoints: Sequence[dict[str, Any]]) -> None:
+-        ep_sizes = {int(ep["ep_size"]) for ep in endpoints}
+-        if len(ep_sizes) > 1:
+-            raise ValueError(f"[tpu-delta] mixed rollout ep_size values are not supported: {sorted(ep_sizes)}")
+-        tp_shard_modes = {ep["tp_shard_non_expert"] for ep in endpoints if int(ep["tp_size"]) > 1}
+-        if len(tp_shard_modes) > 1:
+-            raise ValueError(
+-                f"[tpu-delta] mixed rollout tp_shard_non_expert values are not supported: {sorted(tp_shard_modes)}"
+-            )
+-        layouts = {ep.get("expert_layout", _EXPERT_LAYOUT_ROW_MAJOR) for ep in endpoints}
+-        if len(layouts) > 1:
+-            raise ValueError(f"[tpu-delta] mixed rollout expert_layout values are not supported: {sorted(layouts)}")
+-        if layouts and next(iter(layouts)) != self._expert_layout:
+-            raise ValueError(
+-                f"[tpu-delta] expert_layout mismatch: trainer={self._expert_layout!r} vs engines={sorted(layouts)}"
++    def _get_sender(self) -> Sender:
++        if self._sender is None:
++            self._sender = Sender(
++                rank=dist.get_rank() if dist.is_initialized() else 0,
++                world_size=dist.get_world_size() if dist.is_initialized() else 1,
++                timeout_s=self.args.update_weight_engine_request_timeout,
++                expert_layout=self._expert_layout,
++                numa_cfg=self._numa_cfg,
+             )
++        return self._sender
+
+-    def _collect_encode_jobs(
+-        self,
+-        local_weights: list[_LocalWeight],
+-        *,
+-        rank: int,
+-        all_endpoints: Sequence[dict[str, Any]],
+-    ) -> tuple[
+-        dict[
+-            _EncodeKey,
+-            tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
+-        ],
+-        dict[_EncodeKey, tuple[str, list[int]]],
+-        dict[_EncodeKey, list[str]],
+-    ]:
+-        self._validate_endpoint_modes(all_endpoints)
+-        world_size = dist.get_world_size() if dist.is_initialized() else 1
+-        encode_jobs: dict[
+-            _EncodeKey,
+-            tuple[str, str, list[int], torch.Tensor, tuple[int, int, int] | None, tuple[int, int, int] | None],
+-        ] = {}
+-        meta_by_key: dict[_EncodeKey, tuple[str, list[int]]] = {}
+-        routes_by_key: dict[_EncodeKey, list[str]] = defaultdict(list)
+-        for name, local_tensor, block in local_weights:
+-            gshape = _full_shape(local_tensor, block)
+-            dtype_name = str(local_tensor.dtype).removeprefix("torch.")
+-            for addr, src_slice, dst_slice in _route_shard(
+-                name=name,
+-                local_tensor=local_tensor,
+-                block=block,
+-                global_shape=gshape,
+-                rank=rank,
+-                endpoints=all_endpoints,
+-                world_size=world_size,
+-            ):
+-                key = (name, src_slice, dst_slice)
+-                routes_by_key[key].append(addr)
+-                if key not in encode_jobs:
+-                    encode_jobs[key] = (name, dtype_name, gshape, local_tensor, src_slice, dst_slice)
+-                    meta_by_key[key] = (dtype_name, gshape)
+-        return encode_jobs, meta_by_key, routes_by_key
+-
+-    def _encode_and_send_no_gloo(
+-        self,
+-        local_weights: list[_LocalWeight],
+-        *,
+-        rank: int,
+-        all_endpoints: Sequence[dict[str, Any]],
+-        all_addrs: Sequence[str],
+-        is_full: bool,
+-        stream_bytes: bytes,
+-        base_version: int,
+-        target_version: int,
+-        relay_hops: int = 0,
+-        cancel_event: threading.Event | None = None,
+-        addr_to_group: dict[str, int] | None = None,
+-        prof_out: dict[str, float] | None = None,
+-    ) -> tuple[dict[_SliceKey, np.ndarray], int, int, int]:
+-        """Stream shards over TCP as bounded-in-flight encode jobs finish (zero-copy FULL_RAW)."""
+-        t_col0 = time.perf_counter() if prof_out is not None else 0.0
+-        encode_jobs, meta_by_key, routes_by_key = self._collect_encode_jobs(
+-            local_weights, rank=rank, all_endpoints=all_endpoints
+-        )
+-        if prof_out is not None:
+-            prof_out["collect_s"] += time.perf_counter() - t_col0
+-            prof_out["max_routes_per_key"] = float(max((len(v) for v in routes_by_key.values()), default=0))
+-        new_snapshots: dict[_SliceKey, np.ndarray] = {}
+-        sent_counts = {addr: 0 for addr in all_addrs}
+-        raw_bytes = 0
+-        wire_bytes = 0
+-        dirty_shards = 0
+-        hops_prefix = RELAY_HOPS_STRUCT.pack(relay_hops) if relay_hops > 0 else b""
+-        shard_msg_type = MSG_RELAY_SHARD if relay_hops > 0 else MSG_SHARD
+-        done_msg_type = MSG_RELAY_DONE if relay_hops > 0 else MSG_SYNC_DONE
+-        skip_unchanged_copy = _env_flag("TPU_DELTA_SKIP_UNCHANGED_COPY")
+-        fused_encode = _env_flag_default("TPU_DELTA_FUSED_ENCODE", True)
+-        # Only allow in-place snapshot update when a single encode job reads each (name, src_slice).
+-        slice_refcounts: dict[_SliceKey, int] = defaultdict(int)
+-        for _jname, _jdtype, _jgshape, _jtensor, jsrc, _jdst in encode_jobs.values():
+-            slice_refcounts[(_jname, jsrc)] += 1
+-        sender_threads = _env_nonneg_int("TPU_DELTA_SENDER_THREADS")
+-        hoist_hdr = _env_flag("TPU_DELTA_HOIST_HDR") or sender_threads > 0
+-        use_prof = prof_out is not None
+-
+-        unique_addrs = sorted(set(all_addrs))
+-        n_sender_workers = min(sender_threads, len(unique_addrs)) if (sender_threads > 0 and unique_addrs) else 0
+-        addr_worker: dict[str, int] = {}
+-        sender_queues: list[queue.Queue[Any]] = []
+-        sender_pool: list[threading.Thread] = []
+-        sender_abort = threading.Event()
+-        sender_error_lock = threading.Lock()
+-        sender_error: list[BaseException | None] = [None]
+-        sender_stats: list[list[float]] = []
+-
+-        def _set_sender_error(exc: BaseException) -> None:
+-            with sender_error_lock:
+-                if sender_error[0] is None:
+-                    sender_error[0] = exc
+-            sender_abort.set()
+-
+-        def _check_sender_abort() -> None:
+-            if cancel_event is not None and cancel_event.is_set():
+-                return
+-            with sender_error_lock:
+-                err = sender_error[0]
+-            if err is not None:
+-                raise err
+-
+-        def _enqueue_sender(wid: int, item: Any) -> bool:
+-            q = sender_queues[wid]
+-            while True:
+-                _check_sender_abort()
+-                if cancel_event is not None and cancel_event.is_set():
+-                    return False
+-                try:
+-                    q.put(item, timeout=0.1)
+-                    return True
+-                except queue.Full:
+-                    continue
+-
+-        def _start_sender_workers() -> None:
+-            # Round-robin each distinct data_addr (socket) across all sender threads so a single
+-            # engine group never pins all of its rank sockets to one writer thread, while still
+-            # guaranteeing strict single-thread ownership per TCP socket.
+-            for idx, addr in enumerate(unique_addrs):
+-                addr_worker[addr] = idx % n_sender_workers
+-            qcap = max(16, _DEFAULT_INFLIGHT)
+-            for wid in range(n_sender_workers):
+-                q: queue.Queue[Any] = queue.Queue(maxsize=qcap)
+-                stats = [0.0, 0.0, 0.0]  # [send_call_s, done_send_s, n_write_calls]
+-                sender_queues.append(q)
+-                sender_stats.append(stats)
+-
+-                def _sender_loop(my_q: queue.Queue[Any] = q, my_stats: list[float] = stats) -> None:
+-                    try:
+-                        if self._numa_cfg is not None:
+-                            _apply_numa_to_thread(self._numa_cfg, False)
+-                        while True:
+-                            if sender_abort.is_set() or (cancel_event is not None and cancel_event.is_set()):
+-                                return
+-                            try:
+-                                item = my_q.get(timeout=0.1)
+-                            except queue.Empty:
+-                                continue
+-                            if item is None:
+-                                return
+-                            kind, addr, head, payload_view, body = item
+-                            sock = self._get_conn(addr)
+-                            t_w0 = time.perf_counter() if use_prof else 0.0
+-                            write_frame_prepacked(sock, head, payload_view, body)
+-                            if use_prof:
+-                                dt = time.perf_counter() - t_w0
+-                                if kind == "shard":
+-                                    my_stats[0] += dt
+-                                else:
+-                                    my_stats[1] += dt
+-                                my_stats[2] += 1.0
+-                    except BaseException as exc:  # noqa: BLE001
+-                        _set_sender_error(exc)
+-
+-                th = threading.Thread(target=_sender_loop, name=f"tpu-delta-send-{wid}", daemon=True)
+-                th.start()
+-                sender_pool.append(th)
+-
+-        def _stop_sender_workers(*, drain: bool) -> None:
+-            if not sender_pool:
+-                return
+-            if not drain:
+-                sender_abort.set()
+-            else:
+-                for wid in range(len(sender_queues)):
+-                    if not _enqueue_sender(wid, None):
+-                        sender_abort.set()
+-                        break
+-            for th in sender_pool:
+-                th.join()
+-            sender_pool.clear()
+-            if prof_out is not None and sender_stats:
+-                prof_out["send_call_s"] += max(s[0] for s in sender_stats)
+-                prof_out["done_send_s"] += max(s[1] for s in sender_stats)
+-                prof_out["n_write_calls"] += sum(s[2] for s in sender_stats)
+-
+-        jobs_iter = iter(encode_jobs.items())
+-        pending: dict[Any, _EncodeKey] = {}
+-        numa_cfg = self._numa_cfg
+-        pool = (
+-            ThreadPoolExecutor(
+-                max_workers=_DEFAULT_ENC_WORKERS,
+-                initializer=_apply_numa_to_thread,
+-                initargs=(numa_cfg, True),
+-            )
+-            if numa_cfg is not None
+-            else ThreadPoolExecutor(max_workers=_DEFAULT_ENC_WORKERS)
+-        )
+-        try:
+-            if n_sender_workers > 0:
+-                _start_sender_workers()
++    def _commit_transfer(self, plan: dict[str, Any], result: SendResult) -> None:
++        assert self._sender is not None
++        if self._coordinator is not None:
++            self._coordinator.commit(plan)
++        self._sender.commit(plan, result)
+
+-            def _fill() -> None:
+-                while len(pending) < _DEFAULT_INFLIGHT:
+-                    try:
+-                        key, (name, dtype_name, gshape, local_tensor, src_slice, dst_slice) = next(jobs_iter)
+-                    except StopIteration:
+-                        return
+-                    fut = pool.submit(
+-                        _encode_one_task,
+-                        name=name,
+-                        dtype_name=dtype_name,
+-                        global_shape=gshape,
+-                        local_tensor=local_tensor,
+-                        src_slice=src_slice,
+-                        dst_slice=dst_slice,
+-                        old_u8=self._prev_slices.get((name, src_slice)),
+-                        is_full=is_full,
+-                        skip_unchanged_copy=skip_unchanged_copy,
+-                        fused_encode=fused_encode and slice_refcounts[(name, src_slice)] == 1,
+-                        prof=use_prof,
+-                    )
+-                    pending[fut] = key
+-
+-            _fill()
+-            while pending:
+-                _check_sender_abort()
+-                if cancel_event is not None and cancel_event.is_set():
+-                    _stop_sender_workers(drain=False)
+-                    pool.shutdown(wait=True, cancel_futures=True)
+-                    return new_snapshots, raw_bytes, wire_bytes, dirty_shards
+-                t_ew0 = time.perf_counter() if use_prof else 0.0
+-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+-                if prof_out is not None:
+-                    prof_out["enc_wait_s"] += time.perf_counter() - t_ew0
+-                for fut in done:
+-                    key = pending.pop(fut)
+-                    prev_key, new_u8, encoding, body, checksum, nbytes, enc_prof = fut.result()
+-                    if prof_out is not None and enc_prof is not None:
+-                        sl_s, co_s, de_s, zc_s, su_s, ad_s, enc_kind = enc_prof
+-                        prof_out["slice_copy_s"] += sl_s
+-                        prof_out["codec_s"] += co_s
+-                        prof_out["diff_emit_s"] += de_s
+-                        prof_out["zstd_comp_s"] += zc_s
+-                        prof_out["snap_upd_s"] += su_s
+-                        prof_out["adler_s"] += ad_s
+-                        if enc_kind == "unchanged":
+-                            prof_out["n_unchanged"] += 1.0
+-                        elif enc_kind == "full_raw":
+-                            prof_out["n_full_raw"] += 1.0
+-                        else:
+-                            prof_out["n_delta"] += 1.0
+-                    if prev_key not in new_snapshots:
+-                        new_snapshots[prev_key] = new_u8
+-                        raw_bytes += nbytes
+-                    if encoding == ENCODING_UNCHANGED:
+-                        continue
+-                    name, _src_slice, dst_slice = key
+-                    dtype_name, gshape = meta_by_key[key]
+-                    meta = {
+-                        "name": name,
+-                        "dtype": dtype_name,
+-                        "global_shape": gshape,
+-                        "slice": list(dst_slice) if dst_slice is not None else None,
+-                        "encoding": encoding,
+-                        "adler32": checksum,
+-                    }
+-                    shard_body: bytes | memoryview = memoryview(new_u8) if body is None else body
+-                    body_len = shard_body.nbytes if isinstance(shard_body, memoryview) else len(shard_body)
+-                    t_h0 = time.perf_counter() if use_prof else 0.0
+-                    shard_header = encode_shard_header(meta, prefix=hops_prefix)
+-                    if hoist_hdr:
+-                        head, payload_view = pack_frame_prefix(
+-                            msg_type=shard_msg_type,
+-                            stream_id_bytes=stream_bytes,
+-                            base_version=base_version,
+-                            target_version=target_version,
+-                            payload=shard_header,
+-                            body_len=body_len,
+-                        )
+-                    else:
+-                        head, payload_view = b"", None
+-                    if prof_out is not None:
+-                        prof_out["hdr_s"] += time.perf_counter() - t_h0
+-                    dirty_shards += 1
+-                    wire_bytes += len(shard_header) + body_len
+-                    for addr in routes_by_key[key]:
+-                        if n_sender_workers > 0:
+-                            if not _enqueue_sender(
+-                                addr_worker[addr],
+-                                ("shard", addr, head, payload_view, shard_body),
+-                            ):
+-                                _stop_sender_workers(drain=False)
+-                                pool.shutdown(wait=True, cancel_futures=True)
+-                                return new_snapshots, raw_bytes, wire_bytes, dirty_shards
+-                        else:
+-                            sock = self._get_conn(addr)
+-                            t_w0 = time.perf_counter() if use_prof else 0.0
+-                            if hoist_hdr:
+-                                write_frame_prepacked(sock, head, payload_view, shard_body)
+-                            else:
+-                                write_frame(
+-                                    sock,
+-                                    msg_type=shard_msg_type,
+-                                    stream_id_bytes=stream_bytes,
+-                                    base_version=base_version,
+-                                    target_version=target_version,
+-                                    payload=shard_header,
+-                                    body=shard_body,
+-                                )
+-                            if prof_out is not None:
+-                                prof_out["send_call_s"] += time.perf_counter() - t_w0
+-                                prof_out["n_write_calls"] += 1.0
+-                        sent_counts[addr] += 1
+-                    del shard_header, shard_body
+-                _fill()
+-
+-            for addr, count in sent_counts.items():
+-                done_payload = SYNC_DONE_STRUCT.pack(rank, count)
+-                done_bytes = hops_prefix + done_payload if hops_prefix else done_payload
+-                if n_sender_workers > 0:
+-                    head, payload_view = pack_frame_prefix(
+-                        msg_type=done_msg_type,
+-                        stream_id_bytes=stream_bytes,
+-                        base_version=base_version,
+-                        target_version=target_version,
+-                        payload=done_bytes,
+-                        body_len=0,
+-                    )
+-                    if not _enqueue_sender(
+-                        addr_worker[addr],
+-                        ("done", addr, head, payload_view, b""),
+-                    ):
+-                        _stop_sender_workers(drain=False)
+-                        pool.shutdown(wait=True, cancel_futures=True)
+-                        return new_snapshots, raw_bytes, wire_bytes, dirty_shards
+-                else:
+-                    t_d0 = time.perf_counter() if use_prof else 0.0
+-                    write_frame(
+-                        self._get_conn(addr),
+-                        msg_type=done_msg_type,
+-                        stream_id_bytes=stream_bytes,
+-                        base_version=base_version,
+-                        target_version=target_version,
+-                        payload=done_bytes,
+-                    )
+-                    if prof_out is not None:
+-                        prof_out["done_send_s"] += time.perf_counter() - t_d0
+-                        prof_out["n_write_calls"] += 1.0
+-            if n_sender_workers > 0:
+-                _stop_sender_workers(drain=True)
+-                _check_sender_abort()
+-            t_pj0 = time.perf_counter() if use_prof else 0.0
+-            pool.shutdown(wait=True)
+-            if prof_out is not None:
+-                prof_out["pool_join_s"] += time.perf_counter() - t_pj0
+-        except BaseException:
+-            _stop_sender_workers(drain=False)
+-            pool.shutdown(wait=True, cancel_futures=True)
+-            self._close_conns()
+-            raise
+-        return new_snapshots, raw_bytes, wire_bytes, dirty_shards
++    def _collect_encode_jobs(
++        self, local_weights: list[_LocalWeight], *, rank: int, all_endpoints: Sequence[dict[str, Any]]
++    ):
++        return self._get_sender()._collect_encode_jobs(local_weights, rank=rank, all_endpoints=all_endpoints)
+
+     def _encode_and_send(
+         self,
+         local_weights: list[_LocalWeight],
++        plan: dict[str, Any],
+         *,
+-        rank: int,
+-        all_endpoints: Sequence[dict[str, Any]],
+-        all_addrs: Sequence[str],
+-        is_full: bool,
+-        stream_bytes: bytes,
+-        base_version: int,
+-        target_version: int,
+-        relay_hops: int = 0,
+-        addr_to_group: dict[str, int] | None = None,
+         prof_out: dict[str, float] | None = None,
+-    ) -> tuple[dict[_SliceKey, np.ndarray], int, int, int]:
++    ) -> SendResult:
+         send_error: BaseException | None = None
+-        result: tuple[dict[_SliceKey, np.ndarray], int, int, int] | None = None
++        result: SendResult | None = None
+         try:
+-            result = self._encode_and_send_no_gloo(
+-                local_weights,
+-                rank=rank,
+-                all_endpoints=all_endpoints,
+-                all_addrs=all_addrs,
+-                is_full=is_full,
+-                stream_bytes=stream_bytes,
+-                base_version=base_version,
+-                target_version=target_version,
+-                relay_hops=relay_hops,
+-                addr_to_group=addr_to_group,
+-                prof_out=prof_out,
+-            )
++            result = self._get_sender().send(local_weights, plan, prof_out=prof_out)
+         except BaseException as exc:  # noqa: BLE001
+             send_error = exc
+
+@@ -2873,50 +1639,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             except RuntimeError:
+                 pass
+
+-    def _begin_receive_on_engines(
+-        self,
+-        updaters: list[_RolloutCellUpdater],
+-        *,
+-        base_version: int,
+-        target_version: int,
+-        is_full: bool,
+-        relay_enabled: bool,
+-    ) -> list[_RolloutCellUpdater]:
+-        expected_senders = list(range(dist.get_world_size()))
+-        next_by_cell: dict[str, list[str]] = {}
+-        if relay_enabled:
+-            n_eng = len(updaters)
+-            for idx, u in enumerate(updaters):
+-                next_eps = self._endpoint_table[updaters[(idx + 1) % n_eng].cell_id]
+-                next_by_cell[u.cell_id] = [ep["data_addr"] for ep in next_eps]
+-        return _call_engines(
+-            updaters,
+-            "tpu_delta.begin_receive",
+-            lambda u: {
+-                "stream_id": self._stream_id,
+-                "base_version": base_version,
+-                "target_version": target_version,
+-                "is_full": is_full,
+-                "expected_senders": expected_senders,
+-                "expert_layout": self._expert_layout,
+-                **({"relay_next_by_tp": next_by_cell[u.cell_id]} if relay_enabled else {}),
+-            },
+-            flush_cache=False,
+-        )
+-
+-    def _engine_lanes(self, cell_id: str) -> list[tuple[int, int, int, int]]:
+-        return [
+-            (int(ep["tp_rank"]), int(ep["tp_size"]), int(ep["ep_rank"]), int(ep["ep_size"]))
+-            for ep in self._endpoint_table[cell_id]
+-        ]
+-
+     def _can_relay_full(self, updaters: list[_RolloutCellUpdater]) -> bool:
+-        if len(updaters) < 2:
+-            return False
+-        if not all(ep["supports_relay"] for u in updaters for ep in self._endpoint_table[u.cell_id]):
+-            return False
+-        ref_lanes = self._engine_lanes(updaters[0].cell_id)
+-        return all(self._engine_lanes(u.cell_id) == ref_lanes for u in updaters[1:])
++        return self._coordinator is not None and self._coordinator.can_relay_full([u.cell_id for u in updaters])
+
+     def _start_bg_delta(
+         self,
+@@ -2930,27 +1654,20 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         t_prep: float,
+     ) -> None:
+         stream_id = sync_meta["stream_id"]
+-        stream_bytes = stream_id_to_bytes(stream_id)
+-        base_version: int = sync_meta["base_version"]
+         target_version: int = sync_meta["target_version"]
+         bg_sync_id: int = sync_meta["bg_sync_id"]
+-        endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
+         controller_address: str = sync_meta["controller_address"]
+-        all_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
+-        all_addrs = [ep["data_addr"] for ep in all_endpoints]
+         world_size = dist.get_world_size()
+         timeout_s = float(self.args.update_weight_engine_request_timeout)
+-        install_payload = _install_payload(target_version, timeout_s)
+         weight_version = self._current_weight_version or target_version
+         registrar = self._registrar if rank == 0 else None
+         cancel_event = threading.Event()
+         bg_prof = dict(self._prof) if self._prof is not None else None
+
+         self._bg_error = None
+-        self._bg_new_snapshots = None
+-        self._bg_target_version = target_version
+-        self._bg_sync_id = bg_sync_id
+-        self._bg_counts = (0, 0, 0)
++
++        self._bg_plan = sync_meta
++        self._bg_result = None
+         self._bg_timings = {}
+         self._bg_prof = None
+
+@@ -2959,18 +1676,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             reported = False
+             try:
+                 t_enc0 = time.perf_counter()
+-                new_snapshots, raw_bytes, wire_bytes, dirty_shards = self._encode_and_send_no_gloo(
+-                    local_weights,
+-                    rank=rank,
+-                    all_endpoints=all_endpoints,
+-                    all_addrs=all_addrs,
+-                    is_full=False,
+-                    stream_bytes=stream_bytes,
+-                    base_version=base_version,
+-                    target_version=target_version,
+-                    cancel_event=cancel_event,
+-                    prof_out=bg_prof,
+-                )
++
++                assert self._sender is not None
++                result = self._sender.send(local_weights, sync_meta, cancel_event=cancel_event, prof_out=bg_prof)
+                 if cancel_event.is_set():
+                     return
+                 t_enc = t_enc0
+@@ -3000,19 +1708,14 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                     if cancel_event.is_set():
+                         return
+                     session.install_issued = True
+-                    install_updaters = [self.cell_updaters_of_cell_id[cid] for cid in endpoint_table]
+-                    _call_engines(
+-                        install_updaters,
+-                        "tpu_delta.install",
+-                        lambda _u: dict(install_payload),
+-                        flush_cache=False,
+-                    )
++
++                    assert self._coordinator is not None
++                    self._coordinator.install(sync_meta)
+                     t_inst = time.perf_counter()
+                     self._close_engine_session(session, weight_version=weight_version)
+                     t_fin = time.perf_counter()
+
+-                self._bg_new_snapshots = new_snapshots
+-                self._bg_counts = (raw_bytes, wire_bytes, dirty_shards)
++                self._bg_result = result
+                 if rank == 0:
+                     self._bg_timings = {
+                         "tpu_delta/bg_encode_s": t_enc - t_enc0,
+@@ -3087,6 +1790,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             self._flush_pending_small_gathers()
+             t_ds0 = time.perf_counter() if prof is not None else 0.0
+             with agree_on_failure_context(context="[tpu-delta] d2h sync"):
++                self._get_sender()
+                 if self._pending_pretiled_d2h:
+                     self._flush_pending_pretiled_d2h()
+                 if self._pending_ws_d2h:
+@@ -3103,7 +1807,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             if prof is not None:
+                 prof["sort_s"] = time.perf_counter() - t_so0
+             t_iter = time.perf_counter()
+-            weight_shapes, weight_dtypes = _gather_and_validate_manifest(local_weights)
++            weight_shapes, weight_dtypes = gather_manifest(local_weights, group=get_gloo_group())
+             if prof is not None:
+                 prof["manifest_s"] = time.perf_counter() - t_iter
+
+@@ -3122,8 +1826,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             dist.broadcast_object_list(meta_obj, src=0, group=get_gloo_group())
+             sync_meta = meta_obj[0]
+             assert sync_meta is not None
+-            stream_bytes = stream_id_to_bytes(sync_meta["stream_id"])
+-            base_version: int = sync_meta["base_version"]
+             target_version: int = sync_meta["target_version"]
+             is_full: bool = sync_meta["is_full"]
+             if is_full and not self._iter_included_towers:
+@@ -3131,9 +1833,6 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                     "[tpu-delta] full re-anchor requested on a sync that skipped checkpoint towers "
+                     "(TPU_DELTA_SKIP_TOWERS=1); retry sync with include_checkpoint_towers=True"
+                 )
+-            endpoint_table: dict[str, list[dict[str, Any]]] = sync_meta["endpoints"]
+-            relay_root_cell_ids: list[str] | None = sync_meta["relay_root_cell_ids"]
+-            relay_hops = len(relay_root_cell_ids) - 1 if relay_root_cell_ids is not None else 0
+             t_prep = time.perf_counter()
+
+             if self._return_after_d2h and not is_full:
+@@ -3148,50 +1847,26 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                         t_prep=t_prep,
+                     )
+                 return
+-            if relay_root_cell_ids is not None:
+-                root_cell = relay_root_cell_ids[rank % len(relay_root_cell_ids)]
+-                target_endpoints = endpoint_table[root_cell]
+-            else:
+-                target_endpoints = [ep for eps in endpoint_table.values() for ep in eps]
+-            target_addrs = [ep["data_addr"] for ep in target_endpoints]
+-
+-            install_payload = _install_payload(target_version, self.args.update_weight_engine_request_timeout)
+-            if is_full:
+-                # Drop previous snapshots before full-sync encoding to avoid 4x DRAM peak on re-anchor.
+-                self._prev_slices.clear()
+             t_enc = time.perf_counter()
+-            new_snapshots, raw_bytes, wire_bytes, dirty_shards = self._encode_and_send(
+-                local_weights,
+-                rank=rank,
+-                all_endpoints=target_endpoints,
+-                all_addrs=target_addrs,
+-                is_full=is_full,
+-                stream_bytes=stream_bytes,
+-                base_version=base_version,
+-                target_version=target_version,
+-                relay_hops=relay_hops,
+-                prof_out=prof,
+-            )
++
++            result = self._encode_and_send(local_weights, sync_meta, prof_out=prof)
++            _, raw_bytes, wire_bytes, dirty_shards = result
+             t_send = time.perf_counter()
+
+             with agree_on_failure_context(context="[tpu-delta] install"):
+                 if rank == 0:
+                     if session is not None:
+                         session.install_issued = True
+-                    updaters = [self.cell_updaters_of_cell_id[cell_id] for cell_id in endpoint_table]
+-                    _call_engines(
+-                        updaters,
+-                        "tpu_delta.install",
+-                        lambda _u: dict(install_payload),
+-                        flush_cache=False,
+-                    )
++
++                    assert self._coordinator is not None
++                    self._coordinator.install(sync_meta)
+                     if session is not None:
+                         self._close_engine_session(
+                             session, weight_version=self._current_weight_version or target_version
+                         )
+             t_inst = time.perf_counter()
+-            self._prev_slices = new_snapshots
+-            self._committed_version = target_version
++
++            self._commit_transfer(sync_meta, result)
+         except BaseException:
+             # Stop any background worker launched on this rank before unwinding session/state on partial failure.
+             if self._bg_cancel_event is not None:
+@@ -3203,10 +1878,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                 self._bg_thread = None
+             self._bg_cancel_event = None
+             self._bg_error = None
+-            self._bg_new_snapshots = None
+-            self._bg_target_version = None
+-            self._bg_sync_id = None
+-            self._bg_counts = (0, 0, 0)
++
++            self._bg_plan = None
++            self._bg_result = None
+             self._bg_timings = {}
+             self._bg_prof = None
+             self._has_pending_sync = False
+@@ -3214,7 +1888,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+                 self._abandon_engine_session(session)
+             if begun:
+                 # Re-init receivers on retry so any stuck _active_sync is discarded cleanly.
+-                self._reset_sync_state(reinit_engines=True)
++                self.invalidate_baseline()
+             raise
+         finally:
+             self._d2h_sources.clear()
+@@ -3243,6 +1917,13 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+             prof=prof,
+         )
+
++    def _dispatch(self, handler: str, payloads: dict[str, dict[str, Any]]) -> list[str]:
++        updaters = [self.cell_updaters_of_cell_id[cell] for cell in payloads]
++        if handler == "tpu_delta.install" and any(u.is_errored for u in updaters):
++            raise RuntimeError("a prepared rollout engine failed before installation")
++        alive = _call_engines(updaters, handler, lambda u: payloads[u.cell_id], flush_cache=False)
++        return [u.cell_id for u in alive]
++
+     def _prepare_engines(
+         self,
+         *,
+@@ -3252,71 +1933,24 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
+         updaters = [u for u in self.cell_updaters_of_cell_id.values() if not u.is_errored]
+         if not updaters:
+             raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
+-        controller_address = self._ensure_registrar()
+-        need_init = [u for u in updaters if u.cell_id not in self._registered_cells]
+-        if need_init:
+-            assert self._registrar is not None
+-            for u in need_init:
+-                self._registrar.drop_job(_engine_job_name(u.cell_id))
+-            need_init = _call_engines(
+-                need_init,
+-                "tpu_delta.init_receiver",
+-                lambda u: {
+-                    "controller_address": controller_address,
+-                    "job_name": _engine_job_name(u.cell_id),
+-                    "stream_id": self._stream_id,
+-                    "weight_shapes": weight_shapes,
+-                    "weight_dtypes": weight_dtypes,
+-                    "tp_shard_non_expert": True,
+-                    "transfer_timeout_s": self.args.update_weight_engine_request_timeout,
+-                },
+-                flush_cache=False,
+-            )
+-            expected = {_engine_job_name(u.cell_id): self._engine_tp_sizes[u.cell_id] for u in need_init}
+-            registered = self._registrar.wait_for_engines(expected, timeout_s=self._registration_timeout_s)
+-            all_eps = [ep for eps in (*self._endpoint_table.values(), *registered.values()) for ep in eps]
+-            self._validate_endpoint_modes(all_eps)
+-            for u in need_init:
+-                self._endpoint_table[u.cell_id] = registered[_engine_job_name(u.cell_id)]
+-                self._registered_cells.add(u.cell_id)
+-            # Drop any engine marked errored by init_receiver before _can_relay_full reads _endpoint_table.
+-            updaters = [u for u in updaters if not u.is_errored]
+-            if not updaters:
+-                raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
+-            # Re-anchor all participating engines together when a fresh receiver joins.
+-            self._committed_version = None
+-
+-        is_full = self._committed_version is None
+-        if is_full and not self._iter_included_towers:
+-            raise RuntimeError(
+-                "[tpu-delta] full re-anchor requested on a sync that skipped checkpoint towers "
+-                "(TPU_DELTA_SKIP_TOWERS=1); retry sync with include_checkpoint_towers=True"
++
++        if self._coordinator is None:
++            self._coordinator = Coordinator(
++                bind_ip=NodeProbeMixin._get_node_ip(),
++                world_size=dist.get_world_size(),
++                engine_tp_sizes=self._engine_tp_sizes,
++                dispatch=self._dispatch,
++                allow_partial_prepare="weight_update" in self.args.ft_components,
++                timeout_s=self.args.update_weight_engine_request_timeout,
++                registration_timeout_s=self._registration_timeout_s,
++                expert_layout=self._expert_layout,
+             )
+-        base_version = FULL_BASE_VERSION if is_full else self._committed_version
+-        target_version = 1 if is_full else self._committed_version + 1
+-        relay_enabled = is_full and self._can_relay_full(updaters)
+-        initial_count = len(updaters)
+-        updaters = self._begin_receive_on_engines(
+-            updaters,
+-            base_version=base_version,
+-            target_version=target_version,
+-            is_full=is_full,
+-            relay_enabled=relay_enabled,
++        return self._coordinator.prepare(
++            weight_shapes=weight_shapes,
++            weight_dtypes=weight_dtypes,
++            active_cells=[u.cell_id for u in updaters],
++            may_skip=None if self._iter_included_towers else _is_tower_key,
+         )
+-        # If begin_receive dropped an engine, fall back to direct fanout (receivers ignore relay_next_addr on MSG_SHARD).
+-        if relay_enabled and len(updaters) != initial_count:
+-            relay_enabled = False
+-        self._bg_sync_seq += 1
+-        return {
+-            "controller_address": controller_address,
+-            "stream_id": self._stream_id,
+-            "bg_sync_id": self._bg_sync_seq,
+-            "base_version": base_version,
+-            "target_version": target_version,
+-            "is_full": is_full,
+-            "endpoints": {u.cell_id: self._endpoint_table[u.cell_id] for u in updaters},
+-            "relay_root_cell_ids": [u.cell_id for u in updaters] if relay_enabled else None,
+-        }
+
+
+ def _format_snd_diag(version: int, records: Sequence[tuple[str, int, int, float, float, float, float, float]]) -> str:
+@@ -3357,7 +1991,7 @@ def _format_prof_summary(p: dict[str, float]) -> str:
+         f"pre={p['pre_sync_s']:.3f}s sm={p['shard_meta_s']:.3f}s "
+         f"gqkv={p['gather_qkv_s']:.3f}s gsm={p['gather_small_s']:.3f}s "
+         f"bg={p['batch_gather_s']:.3f}s ng={int(p['n_gathers'])} "
+-        f"ctg={p['contig_copy_s']:.3f}s/{p['contig_bytes']/1e6:.1f}MB "
++        f"ctg={p['contig_copy_s']:.3f}s/{p['contig_bytes'] / 1e6:.1f}MB "
+         f"pin={p['pin_alloc_s']:.3f}s "
+         f"d2h_e={p['d2h_experts_s']:.3f}s d2h_t={p['d2h_towers_s']:.3f}s d2h_o={p['d2h_other_s']:.3f}s "
+         f"dsync={p['d2h_sync_s']:.3f}s rd2h={p['raw_d2h_s']:.3f}s/{int(p['n_raw_d2h'])} "
+@@ -3365,7 +1999,7 @@ def _format_prof_summary(p: dict[str, float]) -> str:
+         f"ws_d2h={p['ws_d2h_s']:.3f}s ws_bind={p['ws_d2h_bind_s']:.3f}s "
+         f"ws_unbind={p['ws_d2h_unbind_s']:.3f}s ws_chunks={int(p['ws_d2h_chunks'])} "
+         f"ws_fb={int(p['n_ws_d2h_fb'])} pt_n={int(p['pt_n'])} pt_d2h={p['pt_d2h_s']:.3f}s "
+-        f"pt_mb={p['pt_bytes']/1e6:.1f} sort={p['sort_s']:.3f}s man={p['manifest_s']:.3f}s "
++        f"pt_mb={p['pt_bytes'] / 1e6:.1f} sort={p['sort_s']:.3f}s man={p['manifest_s']:.3f}s "
+         f"col={p['collect_s']:.3f}s ew={p['enc_wait_s']:.3f}s hdr={p['hdr_s']:.3f}s "
+         f"snd={p['send_call_s']:.3f}s done={p['done_send_s']:.3f}s pj={p['pool_join_s']:.3f}s "
+         f"gloo={p['gloo_s']:.3f}s wr={int(p['n_write_calls'])} mr={int(p['max_routes_per_key'])} "
+diff --git a/miles/ray/placement_group.py b/miles/ray/placement_group.py
+index c1caba77c9..ecbec8d521 100644
+--- a/miles/ray/placement_group.py
++++ b/miles/ray/placement_group.py
+@@ -5,6 +5,7 @@ import re
+ import shutil
+ import socket
+ from argparse import Namespace
++from dataclasses import replace
+ from pathlib import Path
+ from typing import NamedTuple
+
+@@ -515,6 +516,10 @@ def _assert_external_trainer_in_run(identity: DeploymentIdentity, *, args, train
+     ), f"{TRAINER_CONTROLLER_ADDRS_FLAG} keys trainer {identity.trainer_id!r} under {trainer_id!r}"
+
+
++# A receipt is consumed once. A restart, failed publication or changed membership forces a full refresh.
++_delta_receipts: dict[tuple[str | None, str | None, str], tuple[str, int, dict[str, str]]] = {}
++
++
+ class PendingWeightUpdate:
+     """Deferred end_update_weights + rollout version commit for a background weight transfer."""
+
+@@ -615,6 +620,14 @@ async def _finalize_update_weights(
+
+     if output.weight_version is not None:
+         await rollout_executor.set_weight_version(output.weight_version, trainer_model_id=trainer_model_id)
++        if args.update_weight_transfer_mode == "tpu-delta" and not output.failed_cell_ids:
++            # TrainGroup generates one UUID for this attempt and passes it to every trainer rank.
++            if output.debug_weight_update_id is not None:
++                _delta_receipts[args.run_uuid, trainer_model_id, info.receiver_pool] = (
++                    output.debug_weight_update_id,
++                    output.weight_version,
++                    dict(info.snapshot_cell_id_to_hashes),
++                )
+
+
+ # TODO: move (when reorganizing files)
+@@ -636,6 +649,10 @@ async def update_weights(
+     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+     replay_checkpoint_dir = None
+     try:
++        if args.update_weight_transfer_mode == "tpu-delta":
++            receipt = _delta_receipts.pop((args.run_uuid, trainer_model_id, info.receiver_pool), None)
++            if receipt is not None and receipt[2] == info.snapshot_cell_id_to_hashes:
++                info = replace(info, published_delta=receipt[:2])
+         output: WeightUpdateOutput = await actor_model.update_weights(
+             info=info, rollout_id=rollout_id, export_dir=export_dir
+         )
+diff --git a/miles/ray/rollout/inference_controller.py b/miles/ray/rollout/inference_controller.py
+index 710ee098c3..c441662861 100644
+--- a/miles/ray/rollout/inference_controller.py
++++ b/miles/ray/rollout/inference_controller.py
+@@ -565,6 +565,7 @@ class UpdatableEngines:
+     engine_cell_ids: list[str]
+     snapshot_cell_id_to_hashes: dict[str, str]
+     receiver_pool: str = "rollout"
++    published_delta: tuple[str, int] | None = None
+
+     def __post_init__(self) -> None:
+         num_engines = len(self.rollout_engines)
+diff --git a/miles/utils/gap_byteplane.py b/miles/utils/gap_byteplane.py
+index 35faac4fa0..53ab999058 100644
+--- a/miles/utils/gap_byteplane.py
++++ b/miles/utils/gap_byteplane.py
+@@ -1,1049 +1,41 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""Lossless BF16-to-BF16 gap-byteplane + zstd wire codec (TBD1 v1).
+-
+-Wire format matches ``sglang_tpu/rl/weight_sync/gap_byteplane.py`` byte for byte:
+-  - Fixed frame header (little-endian): magic(4s) msg_type(u8) stream_id(16s)
+-    base_version(u32) target_version(u32) payload_len(u64).
+-  - MSG_SHARD payload: meta_len(u32) + UTF-8 JSON meta + raw body bytes.
+-  - MSG_SYNC_DONE payload: sender_rank(u32) + shard_count(u32).
+-  - MSG_RELAY_SHARD payload: hops_left(u16) + MSG_SHARD payload (full syncs only).
+-  - MSG_RELAY_DONE payload: hops_left(u16) + MSG_SYNC_DONE payload (full syncs only).
+-  - GAP_BP_ZSTD1 body: zstd(<IB(count, gap_bytes) + LE gap byte planes + <u2 new values).
+-    Carries new BF16 bit patterns (not XOR), so shard applies are idempotent and
+-    receivers never need a separate XOR reference snapshot.
+-
+-Performance notes:
+-  - Optional runtime-compiled C helper (gcc -O3 -march=native) accelerates single-pass
+-    gap packing and scatter apply with byte-identical wire output and pure-NumPy fallback.
+-  - Default zstd level is -5 (TPU_DELTA_ZSTD_LEVEL overrides, e.g. 1 for tighter WAN/DCN wire).
+-  - POSIX sendmsg() coalesces the tiny frame header+metadata and gathers body zero-copy.
+-"""
+-
+-from __future__ import annotations
+-
+-import ctypes
+-import hashlib
+-import json
+-import logging
+-import os
+-import socket
+-import struct
+-import subprocess
+-import threading
+-import uuid
+-import zlib
+-from typing import Any
+-
+-import numpy as np
+-
+-logger = logging.getLogger(__name__)
+-
+-MAGIC = b"TBD1"
+-MSG_SHARD = 1
+-MSG_SYNC_DONE = 2
+-MSG_RELAY_SHARD = 3
+-MSG_RELAY_DONE = 4
+-FULL_BASE_VERSION = 0xFFFFFFFF
+-
+-ENCODING_UNCHANGED = 0
+-ENCODING_FULL_RAW = 1
+-ENCODING_GAP_BP_ZSTD1 = 2
+-
+-HEADER_STRUCT = struct.Struct("<4sB16sIIQ")
+-META_LEN_STRUCT = struct.Struct("<I")
+-SYNC_DONE_STRUCT = struct.Struct("<II")
+-RELAY_HOPS_STRUCT = struct.Struct("<H")
+-GAP_HEADER_STRUCT = struct.Struct("<IB")
+-_MAX_U32 = 0xFFFFFFFF
+-_MAX_META_BYTES = 1 << 20
+-DEFAULT_MAX_PAYLOAD_BYTES = 4 << 30
+-DEFAULT_ZSTD_LEVEL = int(os.environ.get("TPU_DELTA_ZSTD_LEVEL") or "-5")
+-_CACHE_MAX_ELEMS = 16 * 1024 * 1024  # Cap thread-local scratch cache (~192 MiB/thread).
+-
+-_C_SRC = r"""
+-#include <stdint.h>
+-#include <stddef.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#if (defined(__AVX512F__) && defined(__AVX512BW__)) || defined(__AVX2__)
+-#include <immintrin.h>
+-#endif
+-
+-typedef struct {
+-    uint32_t *gaps;
+-    uint16_t *vals;
+-    size_t elem_cap;
+-    uint8_t *raw;
+-    size_t raw_cap;
+-} FusedScratch;
+-
+-FusedScratch *fused_scratch_new(void) {
+-    return (FusedScratch *)calloc(1, sizeof(FusedScratch));
+-}
+-
+-void fused_scratch_free(FusedScratch *s) {
+-    if (!s) return;
+-    free(s->gaps);
+-    free(s->vals);
+-    free(s->raw);
+-    free(s);
+-}
+-
+-static int scratch_grow_elems(FusedScratch *s, size_t need, size_t total_elems) {
+-    if (need <= s->elem_cap) return 0;
+-    size_t new_cap = s->elem_cap;
+-    if (new_cap == 0) {
+-        /* Start compact (<= 2M elems = 12 MiB/thread) and double only for dense tensors. */
+-        size_t init = total_elems < 2097152u ? total_elems : 2097152u;
+-        new_cap = init < 4096u ? 4096u : init;
+-    }
+-    while (new_cap < need) {
+-        if (new_cap > ((size_t)-1) / 2u) {
+-            new_cap = need;
+-            break;
+-        }
+-        new_cap *= 2u;
+-    }
+-    if (new_cap > ((size_t)-1) / sizeof(uint32_t)) return -1;
+-    uint32_t *ng = (uint32_t *)realloc(s->gaps, new_cap * sizeof(uint32_t));
+-    if (!ng) return -1;
+-    s->gaps = ng;
+-    uint16_t *nv = (uint16_t *)realloc(s->vals, new_cap * sizeof(uint16_t));
+-    if (!nv) return -1;
+-    s->vals = nv;
+-    s->elem_cap = new_cap;
+-    return 0;
+-}
+-
+-static int scratch_grow_raw(FusedScratch *s, size_t need) {
+-    if (need <= s->raw_cap) return 0;
+-    size_t new_cap = s->raw_cap ? s->raw_cap : (need < 8388608u ? 8388608u : need);
+-    while (new_cap < need) {
+-        if (new_cap > ((size_t)-1) / 2u) {
+-            new_cap = need;
+-            break;
+-        }
+-        new_cap *= 2u;
+-    }
+-    uint8_t *nr = (uint8_t *)realloc(s->raw, new_cap);
+-    if (!nr) return -1;
+-    s->raw = nr;
+-    s->raw_cap = new_cap;
+-    return 0;
+-}
+-
+-static inline size_t write_gap_bytes(
+-    uint8_t *out_bytes,
+-    uint32_t count,
+-    uint8_t gb,
+-    const uint32_t *out_gaps,
+-    const uint16_t *out_vals
+-) {
+-    out_bytes[0] = (uint8_t)(count & 0xffu);
+-    out_bytes[1] = (uint8_t)((count >> 8) & 0xffu);
+-    out_bytes[2] = (uint8_t)((count >> 16) & 0xffu);
+-    out_bytes[3] = (uint8_t)((count >> 24) & 0xffu);
+-    out_bytes[4] = gb;
+-    uint8_t *p0 = out_bytes + 5;
+-    if (gb == 1) {
+-        for (uint32_t k = 0; k < count; ++k) p0[k] = (uint8_t)out_gaps[k];
+-    } else if (gb == 2) {
+-        uint8_t *p1 = p0 + count;
+-        for (uint32_t k = 0; k < count; ++k) {
+-            uint32_t g = out_gaps[k];
+-            p0[k] = (uint8_t)g;
+-            p1[k] = (uint8_t)(g >> 8);
+-        }
+-    } else if (gb == 3) {
+-        uint8_t *p1 = p0 + count;
+-        uint8_t *p2 = p1 + count;
+-        for (uint32_t k = 0; k < count; ++k) {
+-            uint32_t g = out_gaps[k];
+-            p0[k] = (uint8_t)g;
+-            p1[k] = (uint8_t)(g >> 8);
+-            p2[k] = (uint8_t)(g >> 16);
+-        }
+-    } else {
+-        uint8_t *p1 = p0 + count;
+-        uint8_t *p2 = p1 + count;
+-        uint8_t *p3 = p2 + count;
+-        for (uint32_t k = 0; k < count; ++k) {
+-            uint32_t g = out_gaps[k];
+-            p0[k] = (uint8_t)g;
+-            p1[k] = (uint8_t)(g >> 8);
+-            p2[k] = (uint8_t)(g >> 16);
+-            p3[k] = (uint8_t)(g >> 24);
+-        }
+-    }
+-    memcpy(p0 + (size_t)count * gb, out_vals, (size_t)count * sizeof(uint16_t));
+-    return 5 + (size_t)count * ((size_t)gb + 2);
+-}
+-
+-size_t pack_gap_bp_1pass(
+-    const uint8_t *old_u8,
+-    const uint8_t *new_u8,
+-    size_t n,
+-    uint32_t *out_gaps,
+-    uint16_t *out_vals,
+-    uint8_t *out_bytes,
+-    uint32_t *out_count,
+-    uint8_t *out_gap_bytes
+-) {
+-    uint32_t count = 0;
+-    uint32_t prev = 0;
+-    uint32_t max_gap = 0;
+-    for (size_t i = 0; i < n; ++i) {
+-        uint16_t o, nv;
+-        memcpy(&o, old_u8 + i * 2, 2);
+-        memcpy(&nv, new_u8 + i * 2, 2);
+-        if (nv != o) {
+-            uint32_t g = (count == 0) ? (uint32_t)i : ((uint32_t)i - prev);
+-            prev = (uint32_t)i;
+-            if (g > max_gap) max_gap = g;
+-            out_gaps[count] = g;
+-            out_vals[count] = nv;
+-            count++;
+-        }
+-    }
+-    *out_count = count;
+-    if (count == 0) {
+-        *out_gap_bytes = 0;
+-        return 0;
+-    }
+-    uint8_t gb = (max_gap < 256u) ? 1 : ((max_gap < 65536u) ? 2 : ((max_gap < (1u << 24)) ? 3 : 4));
+-    *out_gap_bytes = gb;
+-    return write_gap_bytes(out_bytes, count, gb, out_gaps, out_vals);
+-}
+-
+-/* Single-pass BF16 diff + gap-byteplane emit + optional in-place update of changed lanes in old_u8.
+- * Returns 0 on success, -1 on OOM, -2 on invalid arguments.
+- * Output buffer pointer (*out_raw_ptr) aliases s->raw until the next call on the same scratch.
+- */
+-int pack_gap_bp_fused(
+-    FusedScratch *s,
+-    uint8_t *old_u8,
+-    const uint8_t *new_base,
+-    size_t n_rows,
+-    size_t row_elems,
+-    ptrdiff_t new_row_stride_bytes,
+-    int update_old,
+-    const uint8_t **out_raw_ptr,
+-    size_t *out_raw_len,
+-    uint32_t *out_count,
+-    uint8_t *out_gap_bytes
+-) {
+-    if (!s || !out_raw_ptr || !out_raw_len || !out_count || !out_gap_bytes) return -2;
+-    *out_raw_ptr = NULL;
+-    *out_raw_len = 0;
+-    *out_count = 0;
+-    *out_gap_bytes = 0;
+-    if (n_rows == 0 || row_elems == 0) return 0;
+-    if (!old_u8 || !new_base) return -2;
+-    if (row_elems > (size_t)UINT32_MAX / n_rows) return -2;
+-    if (new_row_stride_bytes < 0 || (size_t)new_row_stride_bytes < row_elems * 2u) return -2;
+-
+-    size_t total_elems = n_rows * row_elems;
+-    uint32_t count = 0;
+-    uint32_t prev = 0;
+-    uint32_t max_gap = 0;
+-    uint32_t base_idx = 0;
+-
+-    for (size_t r = 0; r < n_rows; ++r) {
+-        uint8_t *old_p = old_u8 + r * row_elems * 2u;
+-        const uint8_t *new_p = new_base + (size_t)r * (size_t)new_row_stride_bytes;
+-        size_t i = 0;
+-
+-#if defined(__AVX512F__) && defined(__AVX512BW__)
+-        for (; i + 32u <= row_elems; i += 32u) {
+-            __m512i vo = _mm512_loadu_si512((const void *)(old_p + i * 2u));
+-            __m512i vn = _mm512_loadu_si512((const void *)(new_p + i * 2u));
+-            __mmask32 m = _mm512_cmpneq_epi16_mask(vo, vn);
+-            if (m == 0) continue;
+-            if (s->elem_cap - (size_t)count < 32u) {
+-                if (scratch_grow_elems(s, (size_t)count + 32u, total_elems) != 0) return -1;
+-            }
+-            if (update_old) {
+-                _mm512_mask_storeu_epi16((void *)(old_p + i * 2u), m, vn);
+-            }
+-            uint32_t *gp = s->gaps + count;
+-            uint16_t *vp = s->vals + count;
+-            uint32_t chunk_base = base_idx + (uint32_t)i;
+-            uint32_t local_cnt = 0;
+-            uint32_t mm = (uint32_t)m;
+-            do {
+-                unsigned bit = (unsigned)__builtin_ctz(mm);
+-                mm &= mm - 1u;
+-                uint32_t idx = chunk_base + bit;
+-                uint32_t g = (count + local_cnt == 0u) ? idx : (idx - prev);
+-                prev = idx;
+-                if (g > max_gap) max_gap = g;
+-                gp[local_cnt] = g;
+-                uint16_t nv;
+-                memcpy(&nv, new_p + (i + (size_t)bit) * 2u, 2u);
+-                vp[local_cnt] = nv;
+-                local_cnt++;
+-            } while (mm != 0u);
+-            count += local_cnt;
+-        }
+-#elif defined(__AVX2__)
+-        for (; i + 16u <= row_elems; i += 16u) {
+-            __m256i vo = _mm256_loadu_si256((const void *)(old_p + i * 2u));
+-            __m256i vn = _mm256_loadu_si256((const void *)(new_p + i * 2u));
+-            __m256i eq = _mm256_cmpeq_epi16(vo, vn);
+-            uint32_t neq = ~(uint32_t)_mm256_movemask_epi8(eq);
+-            if (neq == 0u) continue;
+-            if (s->elem_cap - (size_t)count < 16u) {
+-                if (scratch_grow_elems(s, (size_t)count + 16u, total_elems) != 0) return -1;
+-            }
+-            uint32_t m = (neq | (neq >> 1)) & 0x55555555u;
+-            uint32_t *gp = s->gaps + count;
+-            uint16_t *vp = s->vals + count;
+-            uint32_t chunk_base = base_idx + (uint32_t)i;
+-            uint32_t local_cnt = 0;
+-            do {
+-                unsigned bit = (unsigned)__builtin_ctz(m) >> 1;
+-                m &= m - 1u;
+-                uint32_t idx = chunk_base + bit;
+-                uint32_t g = (count + local_cnt == 0u) ? idx : (idx - prev);
+-                prev = idx;
+-                if (g > max_gap) max_gap = g;
+-                gp[local_cnt] = g;
+-                uint16_t nv;
+-                memcpy(&nv, new_p + (i + (size_t)bit) * 2u, 2u);
+-                vp[local_cnt] = nv;
+-                if (update_old) {
+-                    memcpy(old_p + (i + (size_t)bit) * 2u, &nv, 2u);
+-                }
+-                local_cnt++;
+-            } while (m != 0u);
+-            count += local_cnt;
+-        }
+-#else
+-        for (; i + 4u <= row_elems; i += 4u) {
+-            uint64_t o64, n64;
+-            memcpy(&o64, old_p + i * 2u, 8u);
+-            memcpy(&n64, new_p + i * 2u, 8u);
+-            if (o64 == n64) continue;
+-            if (s->elem_cap - (size_t)count < 4u) {
+-                if (scratch_grow_elems(s, (size_t)count + 4u, total_elems) != 0) return -1;
+-            }
+-            for (size_t k = 0; k < 4u; ++k) {
+-                uint16_t o, nv;
+-                memcpy(&o, old_p + (i + k) * 2u, 2u);
+-                memcpy(&nv, new_p + (i + k) * 2u, 2u);
+-                if (nv != o) {
+-                    uint32_t idx = base_idx + (uint32_t)(i + k);
+-                    uint32_t g = (count == 0u) ? idx : (idx - prev);
+-                    prev = idx;
+-                    if (g > max_gap) max_gap = g;
+-                    s->gaps[count] = g;
+-                    s->vals[count] = nv;
+-                    if (update_old) {
+-                        memcpy(old_p + (i + k) * 2u, &nv, 2u);
+-                    }
+-                    count++;
+-                }
+-            }
+-        }
+-#endif
+-        if (i < row_elems) {
+-            size_t rem = row_elems - i;
+-            if (s->elem_cap - (size_t)count < rem) {
+-                if (scratch_grow_elems(s, (size_t)count + rem, total_elems) != 0) return -1;
+-            }
+-            for (; i < row_elems; ++i) {
+-                uint16_t o, nv;
+-                memcpy(&o, old_p + i * 2u, 2u);
+-                memcpy(&nv, new_p + i * 2u, 2u);
+-                if (nv != o) {
+-                    uint32_t idx = base_idx + (uint32_t)i;
+-                    uint32_t g = (count == 0u) ? idx : (idx - prev);
+-                    prev = idx;
+-                    if (g > max_gap) max_gap = g;
+-                    s->gaps[count] = g;
+-                    s->vals[count] = nv;
+-                    if (update_old) {
+-                        memcpy(old_p + i * 2u, &nv, 2u);
+-                    }
+-                    count++;
+-                }
+-            }
+-        }
+-        base_idx += (uint32_t)row_elems;
+-    }
+-
+-    *out_count = count;
+-    if (count == 0u) {
+-        return 0;
+-    }
+-    uint8_t gb = (max_gap < 256u) ? 1u : ((max_gap < 65536u) ? 2u : ((max_gap < (1u << 24)) ? 3u : 4u));
+-    size_t raw_len = 5u + (size_t)count * ((size_t)gb + 2u);
+-    if (scratch_grow_raw(s, raw_len) != 0) return -1;
+-    *out_gap_bytes = gb;
+-    *out_raw_len = write_gap_bytes(s->raw, count, gb, s->gaps, s->vals);
+-    *out_raw_ptr = s->raw;
+-    return 0;
+-}
+-
+-int64_t apply_gap_bp(uint8_t *dst_u8, size_t nelems, const uint8_t *raw, size_t raw_len) {
+-    if (raw_len < 5) return -1;
+-    uint32_t count = (uint32_t)raw[0] | ((uint32_t)raw[1] << 8) | ((uint32_t)raw[2] << 16) | ((uint32_t)raw[3] << 24);
+-    uint8_t gb = raw[4];
+-    if (count == 0 || gb < 1 || gb > 4) return -2;
+-    size_t expected = 5 + (size_t)count * ((size_t)gb + 2);
+-    if (raw_len != expected) return -3;
+-    const uint8_t *p0 = raw + 5;
+-    const uint8_t *vp = p0 + (size_t)count * gb;
+-    uint64_t pos = 0;
+-    if (gb == 1) {
+-        pos = p0[0];
+-        if (pos >= nelems) return -4;
+-        memcpy(dst_u8 + pos * 2, vp, 2);
+-        for (uint32_t k = 1; k < count; ++k) {
+-            uint32_t g = p0[k];
+-            if (g == 0) return -5;
+-            pos += g;
+-            if (pos >= nelems) return -4;
+-            memcpy(dst_u8 + pos * 2, vp + (size_t)k * 2, 2);
+-        }
+-    } else if (gb == 2) {
+-        const uint8_t *p1 = p0 + count;
+-        pos = (uint32_t)p0[0] | ((uint32_t)p1[0] << 8);
+-        if (pos >= nelems) return -4;
+-        memcpy(dst_u8 + pos * 2, vp, 2);
+-        for (uint32_t k = 1; k < count; ++k) {
+-            uint32_t g = (uint32_t)p0[k] | ((uint32_t)p1[k] << 8);
+-            if (g == 0) return -5;
+-            pos += g;
+-            if (pos >= nelems) return -4;
+-            memcpy(dst_u8 + pos * 2, vp + (size_t)k * 2, 2);
+-        }
+-    } else {
+-        for (uint32_t k = 0; k < count; ++k) {
+-            uint32_t g = 0;
+-            for (uint8_t b = 0; b < gb; ++b) g |= ((uint32_t)p0[(size_t)b * count + k] << (8 * b));
+-            if (k > 0 && g == 0) return -5;
+-            pos += g;
+-            if (pos >= nelems) return -4;
+-            memcpy(dst_u8 + pos * 2, vp + (size_t)k * 2, 2);
+-        }
+-    }
+-    return (int64_t)count;
+-}
+-
+-int is_equal_bytes(const uint8_t *a, const uint8_t *b, size_t n) {
+-    return memcmp(a, b, n) == 0 ? 1 : 0;
+-}
+-"""
+-
+-_LIB_LOCK = threading.Lock()
+-_LIB_LOADED = False
+-_LIB: Any = None
+-
+-
+-def _get_c_lib():
+-    global _LIB_LOADED, _LIB
+-    if os.environ.get("TPU_DELTA_DISABLE_C_CODEC", "0") == "1":
+-        return None
+-    if _LIB_LOADED:
+-        return _LIB
+-    with _LIB_LOCK:
+-        if _LIB_LOADED:
+-            return _LIB
+-        try:
+-            digest = hashlib.sha256(_C_SRC.encode("utf-8")).hexdigest()[:12]
+-            base_dir = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
+-            so_path = os.path.join(base_dir, f"tpu_delta_gap_{digest}.so")
+-            if not os.path.exists(so_path):
+-                tmp_c = os.path.join(base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.c")
+-                tmp_so = os.path.join(base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.so")
+-                with open(tmp_c, "w", encoding="utf-8") as f:
+-                    f.write(_C_SRC)
+-                try:
+-                    subprocess.check_call(
+-                        ["gcc", "-O3", "-march=native", "-shared", "-fPIC", tmp_c, "-o", tmp_so],
+-                        stdout=subprocess.DEVNULL,
+-                        stderr=subprocess.PIPE,
+-                    )
+-                    os.replace(tmp_so, so_path)
+-                finally:
+-                    for p in (tmp_c, tmp_so):
+-                        try:
+-                            os.unlink(p)
+-                        except OSError:
+-                            pass
+-            lib = ctypes.CDLL(so_path)
+-            lib.pack_gap_bp_1pass.restype = ctypes.c_size_t
+-            lib.pack_gap_bp_1pass.argtypes = [
+-                ctypes.c_void_p,
+-                ctypes.c_void_p,
+-                ctypes.c_size_t,
+-                ctypes.c_void_p,
+-                ctypes.c_void_p,
+-                ctypes.c_void_p,
+-                ctypes.POINTER(ctypes.c_uint32),
+-                ctypes.POINTER(ctypes.c_uint8),
+-            ]
+-            lib.fused_scratch_new.restype = ctypes.c_void_p
+-            lib.fused_scratch_new.argtypes = []
+-            lib.fused_scratch_free.restype = None
+-            lib.fused_scratch_free.argtypes = [ctypes.c_void_p]
+-            lib.pack_gap_bp_fused.restype = ctypes.c_int
+-            lib.pack_gap_bp_fused.argtypes = [
+-                ctypes.c_void_p,
+-                ctypes.c_void_p,
+-                ctypes.c_void_p,
+-                ctypes.c_size_t,
+-                ctypes.c_size_t,
+-                ctypes.c_ssize_t,
+-                ctypes.c_int,
+-                ctypes.POINTER(ctypes.c_void_p),
+-                ctypes.POINTER(ctypes.c_size_t),
+-                ctypes.POINTER(ctypes.c_uint32),
+-                ctypes.POINTER(ctypes.c_uint8),
+-            ]
+-            lib.apply_gap_bp.restype = ctypes.c_int64
+-            lib.apply_gap_bp.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+-            lib.is_equal_bytes.restype = ctypes.c_int
+-            lib.is_equal_bytes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+-            _LIB = lib
+-            logger.info("[tpu-delta] loaded C gap codec %s", so_path)
+-        except Exception as exc:
+-            logger.warning("[tpu-delta] C gap codec unavailable (%s); falling back to pure NumPy", exc)
+-            _LIB = None
+-        _LIB_LOADED = True
+-        return _LIB
+-
+-
+-def prewarm_c_codec() -> bool:
+-    """Compile/load the optional C gap helper ahead of the first delta step."""
+-    return _get_c_lib() is not None
+-
+-
+-def stream_id_to_bytes(stream_id: str) -> bytes:
+-    return uuid.UUID(hex=stream_id).bytes
+-
+-
+-def stream_id_from_bytes(raw: bytes) -> str:
+-    return uuid.UUID(bytes=raw).hex
+-
+-
+-def adler32_u32(data: Any) -> int:
+-    return zlib.adler32(data) & _MAX_U32
+-
+-
+-class _FusedScratchHandle:
+-    __slots__ = ("ptr", "_free")
+-
+-    def __init__(self, lib: Any) -> None:
+-        self._free = lib.fused_scratch_free
+-        self.ptr = None
+-        ptr = lib.fused_scratch_new()
+-        if not ptr:
+-            raise MemoryError("Failed to allocate FusedScratch")
+-        self.ptr = ptr
+-
+-    def __del__(self) -> None:
+-        ptr = self.ptr
+-        if ptr:
+-            self.ptr = None
+-            self._free(ptr)
+-
+-
+-class _ZstdContextCache(threading.local):
+-    def __init__(self) -> None:
+-        self.compressors: dict[int, Any] = {}
+-        self.decompressor: Any = None
+-        self.gaps: np.ndarray | None = None
+-        self.vals: np.ndarray | None = None
+-        self.raw: np.ndarray | None = None
+-        self.fused_scratch: _FusedScratchHandle | None = None
+-
+-
+-def _get_fused_scratch(lib: Any) -> _FusedScratchHandle:
+-    handle = _TLS.fused_scratch
+-    if handle is None:
+-        handle = _FusedScratchHandle(lib)
+-        _TLS.fused_scratch = handle
+-    return handle
+-
+-
+-# Reuse zstd C contexts and bounded scratch buffers per thread.
+-_TLS = _ZstdContextCache()
+-
+-
+-def _require_zstandard():
+-    import zstandard
+-
+-    return zstandard
+-
+-
+-def _get_compressor(level: int):
+-    cctx = _TLS.compressors.get(level)
+-    if cctx is None:
+-        cctx = _require_zstandard().ZstdCompressor(level=level)
+-        _TLS.compressors[level] = cctx
+-    return cctx
+-
+-
+-def _get_decompressor():
+-    if _TLS.decompressor is None:
+-        _TLS.decompressor = _require_zstandard().ZstdDecompressor()
+-    return _TLS.decompressor
+-
+-
+-def _get_gap_scratch(nelems: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+-    if nelems <= _CACHE_MAX_ELEMS:
+-        if _TLS.gaps is None or _TLS.gaps.size < nelems:
+-            cap = min(max(nelems, 1 << 20), _CACHE_MAX_ELEMS)
+-            _TLS.gaps = np.empty(cap, dtype=np.uint32)
+-            _TLS.vals = np.empty(cap, dtype=np.uint16)
+-            _TLS.raw = np.empty(5 + cap * 6, dtype=np.uint8)
+-        return _TLS.gaps, _TLS.vals, _TLS.raw
+-    return (
+-        np.empty(nelems, dtype=np.uint32),
+-        np.empty(nelems, dtype=np.uint16),
+-        np.empty(5 + nelems * 6, dtype=np.uint8),
+-    )
+-
+-
+-def _check_u8_1d_contiguous(arr: np.ndarray, label: str) -> None:
+-    if not isinstance(arr, np.ndarray) or arr.dtype != np.uint8 or arr.ndim != 1 or not arr.flags.c_contiguous:
+-        raise ValueError(f"{label} must be a 1D C-contiguous uint8 numpy array")
+-
+-
+-def is_equal_u8(old_u8: np.ndarray, new_u8: np.ndarray) -> bool:
+-    """Fast byte-equality check for two 1D C-contiguous uint8 arrays (C ``memcmp`` with NumPy fallback)."""
+-    _check_u8_1d_contiguous(old_u8, "old_u8")
+-    _check_u8_1d_contiguous(new_u8, "new_u8")
+-    if old_u8.size != new_u8.size:
+-        return False
+-    if old_u8.size == 0:
+-        return True
+-    lib = _get_c_lib()
+-    if lib is not None:
+-        return bool(lib.is_equal_bytes(old_u8.ctypes.data, new_u8.ctypes.data, old_u8.size))
+-    return bool(np.array_equal(old_u8, new_u8))
+-
+-
+-def encode_gap_byteplane_zstd(
+-    old_u8: np.ndarray,
+-    new_u8: np.ndarray,
+-    *,
+-    dtype_name: str,
+-    zstd_level: int | None = None,
+-    allow_empty_raw: bool = False,
+-) -> tuple[int, bytes]:
+-    """Encode the diff from ``old_u8`` to ``new_u8``; returns ``(encoding, body)``.
+-
+-    Falls back to ``ENCODING_FULL_RAW`` for non-BF16 tensors or when compressed delta
+-    is not smaller than the raw bytes.
+-    """
+-    _check_u8_1d_contiguous(old_u8, "old_u8")
+-    _check_u8_1d_contiguous(new_u8, "new_u8")
+-    if old_u8.size != new_u8.size:
+-        raise ValueError(f"Mismatched shard byte sizes: old={old_u8.size} new={new_u8.size}")
+-    nbytes = new_u8.size
+-    norm_dtype = dtype_name.removeprefix("torch.")
+-    if norm_dtype != "bfloat16" or nbytes % 2 != 0:
+-        if np.array_equal(old_u8, new_u8):
+-            return ENCODING_UNCHANGED, b""
+-        return ENCODING_FULL_RAW, (b"" if allow_empty_raw else new_u8.tobytes())
+-
+-    nelems = nbytes // 2
+-    if nelems > _MAX_U32:
+-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+-
+-    level = DEFAULT_ZSTD_LEVEL if zstd_level is None else zstd_level
+-    lib = _get_c_lib()
+-    if lib is not None:
+-        gaps, vals, raw = _get_gap_scratch(nelems)
+-        cnt_c = ctypes.c_uint32()
+-        gb_c = ctypes.c_uint8()
+-        sz = lib.pack_gap_bp_1pass(
+-            old_u8.ctypes.data,
+-            new_u8.ctypes.data,
+-            nelems,
+-            gaps.ctypes.data,
+-            vals.ctypes.data,
+-            raw.ctypes.data,
+-            ctypes.byref(cnt_c),
+-            ctypes.byref(gb_c),
+-        )
+-        if cnt_c.value == 0:
+-            return ENCODING_UNCHANGED, b""
+-        compressed = _get_compressor(level).compress(memoryview(raw)[:sz])
+-        if len(compressed) >= nbytes:
+-            return ENCODING_FULL_RAW, (b"" if allow_empty_raw else new_u8.tobytes())
+-        return ENCODING_GAP_BP_ZSTD1, compressed
+-
+-    old_u16 = old_u8.view("<u2")
+-    new_u16 = new_u8.view("<u2")
+-    changed_mask = new_u16 != old_u16
+-    if not np.any(changed_mask):
+-        return ENCODING_UNCHANGED, b""
+-
+-    pos = np.flatnonzero(changed_mask).astype(np.uint32)
+-    vals_u16 = new_u16[changed_mask]
+-    gaps_np = np.empty_like(pos)
+-    gaps_np[0] = pos[0]
+-    if pos.size > 1:
+-        gaps_np[1:] = pos[1:] - pos[:-1]
+-
+-    max_gap = int(gaps_np.max())
+-    gap_bytes = 1 if max_gap < 256 else (2 if max_gap < 65536 else (3 if max_gap < (1 << 24) else 4))
+-    raw_gap = gaps_np.astype("<u4").view(np.uint8).reshape(-1, 4)
+-    planes = np.concatenate([raw_gap[:, b] for b in range(gap_bytes)])
+-    packed = GAP_HEADER_STRUCT.pack(int(pos.size), gap_bytes) + planes.tobytes() + vals_u16.astype("<u2").tobytes()
+-
+-    compressed = _get_compressor(level).compress(packed)
+-    if len(compressed) >= nbytes:
+-        return ENCODING_FULL_RAW, (b"" if allow_empty_raw else new_u8.tobytes())
+-    return ENCODING_GAP_BP_ZSTD1, compressed
+-
+-
+-def encode_gap_byteplane_zstd_fused_ptr(
+-    old_u8: np.ndarray,
+-    new_base_ptr: int,
+-    *,
+-    n_rows: int,
+-    row_elems: int,
+-    new_row_stride_bytes: int,
+-    dtype_name: str,
+-    update_old: bool = False,
+-    zstd_level: int | None = None,
+-    allow_empty_raw: bool = False,
+-    prof_times: list[float] | None = None,
+-) -> tuple[int, bytes]:
+-    """Single-pass zero-copy fused diff+emit+optional in-place snapshot update (TBD1 v1).
+-
+-    Caller must keep the memory backing ``new_base_ptr`` alive for the duration of this call.
+-    If ``prof_times`` is provided (3-element list), accumulates ``[diff_emit_s, zstd_comp_s, snap_upd_s]``.
+-    """
+-    import time
+-
+-    _check_u8_1d_contiguous(old_u8, "old_u8")
+-    if update_old and not old_u8.flags.writeable:
+-        raise ValueError("old_u8 must be writeable when update_old=True")
+-    norm_dtype = dtype_name.removeprefix("torch.")
+-    if norm_dtype != "bfloat16":
+-        raise ValueError(f"Fused BF16 encoder requires bfloat16 dtype, got {dtype_name!r}")
+-    if n_rows < 0 or row_elems < 0:
+-        raise ValueError(f"Invalid shape parameters: n_rows={n_rows}, row_elems={row_elems}")
+-    total_elems = n_rows * row_elems
+-    if total_elems > _MAX_U32:
+-        raise ValueError(f"Shard element count {total_elems} exceeds uint32 gap limit {_MAX_U32}")
+-    nbytes = total_elems * 2
+-    if old_u8.size != nbytes:
+-        raise ValueError(f"Mismatched shard byte sizes: old={old_u8.size} new={nbytes}")
+-    if total_elems == 0:
+-        return ENCODING_UNCHANGED, b""
+-    if new_row_stride_bytes < row_elems * 2:
+-        raise ValueError(f"Invalid row stride {new_row_stride_bytes} for row_elems={row_elems}")
+-
+-    lib = _get_c_lib()
+-    if lib is None:
+-        raise RuntimeError("Fused C gap codec is unavailable")
+-
+-    scratch = _get_fused_scratch(lib)
+-    out_raw_ptr = ctypes.c_void_p()
+-    out_raw_len = ctypes.c_size_t()
+-    out_count = ctypes.c_uint32()
+-    out_gb = ctypes.c_uint8()
+-
+-    t0 = time.perf_counter() if prof_times is not None else 0.0
+-    rc = int(
+-        lib.pack_gap_bp_fused(
+-            scratch.ptr,
+-            old_u8.ctypes.data,
+-            ctypes.c_void_p(new_base_ptr),
+-            n_rows,
+-            row_elems,
+-            new_row_stride_bytes,
+-            1 if update_old else 0,
+-            ctypes.byref(out_raw_ptr),
+-            ctypes.byref(out_raw_len),
+-            ctypes.byref(out_count),
+-            ctypes.byref(out_gb),
+-        )
+-    )
+-    t1 = time.perf_counter() if prof_times is not None else 0.0
+-    if prof_times is not None:
+-        prof_times[0] += t1 - t0
+-    if rc == -1:
+-        raise MemoryError("pack_gap_bp_fused failed to allocate scratch memory")
+-    if rc != 0:
+-        raise ValueError(f"pack_gap_bp_fused failed with rc={rc}")
+-    if out_count.value == 0:
+-        return ENCODING_UNCHANGED, b""
+-
+-    raw_len = int(out_raw_len.value)
+-    raw_buf = (ctypes.c_char * raw_len).from_address(int(out_raw_ptr.value))
+-    level = DEFAULT_ZSTD_LEVEL if zstd_level is None else zstd_level
+-    compressed = _get_compressor(level).compress(memoryview(raw_buf))
+-    if prof_times is not None:
+-        prof_times[1] += time.perf_counter() - t1
+-    if len(compressed) >= nbytes:
+-        if allow_empty_raw:
+-            return ENCODING_FULL_RAW, b""
+-        if update_old:
+-            return ENCODING_FULL_RAW, old_u8.tobytes()
+-        if n_rows == 1:
+-            return ENCODING_FULL_RAW, ctypes.string_at(new_base_ptr, nbytes)
+-        out = bytearray(nbytes)
+-        row_b = row_elems * 2
+-        for r in range(n_rows):
+-            out[r * row_b : (r + 1) * row_b] = ctypes.string_at(new_base_ptr + r * new_row_stride_bytes, row_b)
+-        return ENCODING_FULL_RAW, bytes(out)
+-    return ENCODING_GAP_BP_ZSTD1, compressed
+-
+-
+-def decompress_gap_byteplane_zstd(
+-    body: bytes | memoryview,
+-    expected_nbytes: int,
+-    dtype_name: str,
+-) -> tuple[bytes, int, int, int]:
+-    """Decompress and header-validate a ``GAP_BP_ZSTD1`` body without touching the destination tensor.
+-
+-    Returns ``(raw, nelems, count, gap_bytes)`` so callers can run zstd decompression outside per-tensor locks.
+-    """
+-    norm_dtype = dtype_name.removeprefix("torch.")
+-    if norm_dtype != "bfloat16" or expected_nbytes % 2 != 0:
+-        raise ValueError(
+-            f"GAP_BP_ZSTD1 requires bfloat16 even-byte shard, got dtype={dtype_name!r} bytes={expected_nbytes}"
+-        )
+-    nelems = expected_nbytes // 2
+-    if nelems > _MAX_U32:
+-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+-
+-    max_output_size = GAP_HEADER_STRUCT.size + nelems * 6
+-    zstd = _require_zstandard()
+-    params = zstd.get_frame_parameters(body)
+-    # Require embedded content size so python-zstandard validates exact size, truncation, and trailing bytes.
+-    if params.content_size == zstd.CONTENTSIZE_UNKNOWN:
+-        raise ValueError("GAP_BP_ZSTD1 frame must embed content size")
+-    if params.content_size > max_output_size:
+-        raise ValueError(f"GAP_BP_ZSTD1 decompressed size {params.content_size} exceeds limit {max_output_size}")
+-    raw = _get_decompressor().decompress(body, allow_extra_data=False)
+-
+-    if len(raw) < GAP_HEADER_STRUCT.size:
+-        raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
+-    count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
+-    if count == 0 or not 1 <= gap_bytes <= 4:
+-        raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}")
+-    expected_len = GAP_HEADER_STRUCT.size + count * (gap_bytes + 2)
+-    if len(raw) != expected_len:
+-        raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}")
+-    return raw, nelems, count, gap_bytes
+-
+-
+-def apply_gap_bp_raw(
+-    dst_u8: np.ndarray,
+-    raw: bytes | bytearray | memoryview,
+-    *,
+-    count: int | None = None,
+-    gap_bytes: int | None = None,
+-) -> int:
+-    """Apply an already-decompressed ``GAP_BP_ZSTD1`` buffer into ``dst_u8``."""
+-    _check_u8_1d_contiguous(dst_u8, "dst_u8")
+-    if dst_u8.size % 2 != 0:
+-        raise ValueError(f"GAP_BP_ZSTD1 requires even-byte shard, got bytes={dst_u8.size}")
+-    nelems = dst_u8.size // 2
+-    if nelems > _MAX_U32:
+-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+-
+-    lib = _get_c_lib()
+-    if lib is not None:
+-        raw_bytes = raw if isinstance(raw, bytes) else memoryview(raw).tobytes()
+-        rc = int(lib.apply_gap_bp(dst_u8.ctypes.data, nelems, raw_bytes, len(raw_bytes)))
+-        if rc <= 0:
+-            if rc == -1:
+-                raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw_bytes)} bytes")
+-            if rc == -2:
+-                hdr_count, hdr_gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+-                raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={hdr_count} gap_bytes={hdr_gap_bytes}")
+-            if rc == -3:
+-                hdr_count, hdr_gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw_bytes, 0)
+-                expected_len = GAP_HEADER_STRUCT.size + hdr_count * (hdr_gap_bytes + 2)
+-                raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw_bytes)}, expected {expected_len}")
+-            if rc == -4:
+-                raise ValueError(f"GAP_BP_ZSTD1 index out of bounds for {nelems} elements")
+-            if rc == -5:
+-                raise ValueError("GAP_BP_ZSTD1 contains non-monotonic zero gap")
+-            raise ValueError(f"GAP_BP_ZSTD1 C apply failed with code {rc} (raw_len={len(raw_bytes)}, nelems={nelems})")
+-        return rc
+-
+-    if count is None or gap_bytes is None:
+-        if len(raw) < GAP_HEADER_STRUCT.size:
+-            raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
+-        count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
+-        if count == 0 or not 1 <= gap_bytes <= 4:
+-            raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}")
+-        expected_len = GAP_HEADER_STRUCT.size + count * (gap_bytes + 2)
+-        if len(raw) != expected_len:
+-            raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}")
+-
+-    dst_u16 = dst_u8.view("<u2")
+-    planes_end = GAP_HEADER_STRUCT.size + count * gap_bytes
+-    planes = np.frombuffer(raw, dtype=np.uint8, count=count * gap_bytes, offset=GAP_HEADER_STRUCT.size).reshape(
+-        gap_bytes, count
+-    )
+-    raw_gap = np.zeros((count, 4), dtype=np.uint8)
+-    for b in range(gap_bytes):
+-        raw_gap[:, b] = planes[b]
+-    gaps = raw_gap.view("<u4").reshape(-1)
+-    if count > 1 and np.any(gaps[1:] == 0):
+-        raise ValueError("GAP_BP_ZSTD1 contains non-monotonic zero gap")
+-
+-    # Accumulate in uint64 to reject wrap-around corruption before indexing.
+-    pos = np.cumsum(gaps, dtype=np.uint64)
+-    if int(pos[-1]) >= nelems:
+-        raise ValueError(f"GAP_BP_ZSTD1 index {int(pos[-1])} out of bounds for {nelems} elements")
+-    vals = np.frombuffer(raw, dtype="<u2", count=count, offset=planes_end)
+-    dst_u16[pos] = vals
+-    return count
+-
+-
+-def apply_gap_byteplane_zstd(
+-    dst_u8: np.ndarray,
+-    body: bytes | memoryview,
+-    *,
+-    dtype_name: str,
+-) -> int:
+-    """Decompress ``GAP_BP_ZSTD1`` body and overwrite changed BF16 elements in ``dst_u8``."""
+-    _check_u8_1d_contiguous(dst_u8, "dst_u8")
+-    raw, _nelems, count, gap_bytes = decompress_gap_byteplane_zstd(body, dst_u8.size, dtype_name)
+-    return apply_gap_bp_raw(dst_u8, raw, count=count, gap_bytes=gap_bytes)
+-
+-
+-def encode_shard_header(meta: dict[str, Any], *, prefix: bytes = b"") -> bytes:
+-    meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+-    return prefix + META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes
+-
+-
+-def encode_shard_payload(meta: dict[str, Any], body: bytes, *, prefix: bytes = b"") -> bytes:
+-    return encode_shard_header(meta, prefix=prefix) + body
+-
+-
+-def decode_shard_payload(payload: memoryview | bytes) -> tuple[dict[str, Any], memoryview]:
+-    view = memoryview(payload)
+-    if len(view) < META_LEN_STRUCT.size:
+-        raise ValueError(f"Truncated shard metadata length: {len(view)} bytes")
+-    (meta_len,) = META_LEN_STRUCT.unpack_from(view, 0)
+-    if meta_len > _MAX_META_BYTES or META_LEN_STRUCT.size + meta_len > len(view):
+-        raise ValueError(f"Invalid shard metadata length {meta_len} for payload of {len(view)} bytes")
+-    meta_end = META_LEN_STRUCT.size + meta_len
+-    meta = json.loads(view[META_LEN_STRUCT.size : meta_end].tobytes().decode("utf-8"))
+-    if not isinstance(meta, dict):
+-        raise ValueError(f"Shard metadata must be a JSON object, got {type(meta).__name__}")
+-    return meta, view[meta_end:]
+-
+-
+-def _send_all_iov(sock: socket.socket, bufs: list[memoryview]) -> None:
+-    idx = 0
+-    while idx < len(bufs):
+-        n = sock.sendmsg(bufs[idx:])
+-        if n == 0:
+-            raise ConnectionError("socket connection broken during sendmsg")
+-        while idx < len(bufs) and n >= bufs[idx].nbytes:
+-            n -= bufs[idx].nbytes
+-            idx += 1
+-        if idx < len(bufs) and n > 0:
+-            bufs[idx] = bufs[idx][n:]
+-
+-
+-def pack_frame_prefix(
+-    *,
+-    msg_type: int,
+-    stream_id_bytes: bytes,
+-    base_version: int,
+-    target_version: int,
+-    payload: bytes | bytearray | memoryview,
+-    body_len: int = 0,
+-) -> tuple[bytes, memoryview | None]:
+-    """Prepack the TBD1 header (coalescing small payloads <= 4096 bytes) for multi-target fanout."""
+-    payload_len = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+-    header = HEADER_STRUCT.pack(MAGIC, msg_type, stream_id_bytes, base_version, target_version, payload_len + body_len)
+-    if payload_len and payload_len <= 4096:
+-        head_meta = header + (payload.tobytes() if isinstance(payload, memoryview) else bytes(payload))
+-        return head_meta, None
+-    return header, (memoryview(payload) if payload_len else None)
+-
+-
+-def write_frame_prepacked(
+-    sock: socket.socket,
+-    head: bytes,
+-    payload_view: memoryview | None = None,
+-    body: bytes | bytearray | memoryview = b"",
+-) -> None:
+-    """Send a frame prepared by ``pack_frame_prefix`` without rebuilding header+meta per socket."""
+-    body_len = body.nbytes if isinstance(body, memoryview) else len(body)
+-    if hasattr(sock, "sendmsg"):  # config-access-exempt: socket capability probe for fake/non-POSIX test sockets
+-        bufs = [memoryview(head)]
+-        if payload_view is not None and payload_view.nbytes:
+-            bufs.append(payload_view)
+-        if body_len:
+-            bufs.append(memoryview(body))
+-        _send_all_iov(sock, bufs)
+-        return
+-    sock.sendall(head)
+-    if payload_view is not None and payload_view.nbytes:
+-        sock.sendall(payload_view)
+-    if body_len:
+-        sock.sendall(body)
+-
+-
+-def write_frame(
+-    sock: socket.socket,
+-    *,
+-    msg_type: int,
+-    stream_id_bytes: bytes,
+-    base_version: int,
+-    target_version: int,
+-    payload: bytes | bytearray | memoryview,
+-    body: bytes | bytearray | memoryview = b"",
+-) -> None:
+-    body_len = body.nbytes if isinstance(body, memoryview) else len(body)
+-    head, payload_view = pack_frame_prefix(
+-        msg_type=msg_type,
+-        stream_id_bytes=stream_id_bytes,
+-        base_version=base_version,
+-        target_version=target_version,
+-        payload=payload,
+-        body_len=body_len,
+-    )
+-    write_frame_prepacked(sock, head, payload_view, body)
+-
+-
+-def read_exact_into(sock: socket.socket, buf: bytearray) -> bool:
+-    """Read exactly ``len(buf)`` bytes into ``buf``. Returns False on clean EOF at offset 0."""
+-    view = memoryview(buf)
+-    offset = 0
+-    total = len(buf)
+-    while offset < total:
+-        n = sock.recv_into(view[offset:])
+-        if n == 0:
+-            if offset == 0:
+-                return False
+-            raise EOFError(f"Unexpected EOF after {offset}/{total} bytes")
+-        offset += n
+-    return True
+-
+-
+-def read_frame(
+-    sock: socket.socket,
+-    *,
+-    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+-) -> tuple[int, str, int, int, bytearray] | None:
+-    header_buf = bytearray(HEADER_STRUCT.size)
+-    if not read_exact_into(sock, header_buf):
+-        return None
+-    magic, msg_type, stream_raw, base_version, target_version, payload_len = HEADER_STRUCT.unpack(header_buf)
+-    if magic != MAGIC:
+-        raise ValueError(f"Bad frame magic {magic!r}, expected {MAGIC!r}")
+-    if payload_len > max_payload_bytes:
+-        raise ValueError(f"TBD1 frame payload_len {payload_len} exceeds max_payload_bytes {max_payload_bytes}")
+-    payload = bytearray(payload_len)
+-    if payload_len and not read_exact_into(sock, payload):
+-        raise EOFError(f"Unexpected EOF reading payload of {payload_len} bytes")
+-    return msg_type, stream_id_from_bytes(stream_raw), base_version, target_version, payload
++"""Keep existing TPU delta imports bound to the shared TBD1 codec."""
++
++from tpu_weight_sync.delta import _compat
++
++_MAX_META_BYTES = _compat._MAX_META_BYTES
++_MAX_U32 = _compat._MAX_U32
++DEFAULT_MAX_PAYLOAD_BYTES = _compat.DEFAULT_MAX_PAYLOAD_BYTES
++DEFAULT_ZSTD_LEVEL = _compat.DEFAULT_ZSTD_LEVEL
++ENCODING_FULL_RAW = _compat.ENCODING_FULL_RAW
++ENCODING_GAP_BP_ZSTD1 = _compat.ENCODING_GAP_BP_ZSTD1
++ENCODING_UNCHANGED = _compat.ENCODING_UNCHANGED
++FULL_BASE_VERSION = _compat.FULL_BASE_VERSION
++GAP_HEADER_STRUCT = _compat.GAP_HEADER_STRUCT
++HEADER_STRUCT = _compat.HEADER_STRUCT
++MAGIC = _compat.MAGIC
++META_LEN_STRUCT = _compat.META_LEN_STRUCT
++MSG_RELAY_DONE = _compat.MSG_RELAY_DONE
++MSG_RELAY_SHARD = _compat.MSG_RELAY_SHARD
++MSG_SHARD = _compat.MSG_SHARD
++MSG_SYNC_DONE = _compat.MSG_SYNC_DONE
++RELAY_HOPS_STRUCT = _compat.RELAY_HOPS_STRUCT
++SYNC_DONE_STRUCT = _compat.SYNC_DONE_STRUCT
++adler32_u32 = _compat.adler32_u32
++apply_gap_bp_raw = _compat.apply_gap_bp_raw
++apply_gap_byteplane_zstd = _compat.apply_gap_byteplane_zstd
++decode_shard_payload = _compat.decode_shard_payload
++decompress_gap_byteplane_zstd = _compat.decompress_gap_byteplane_zstd
++encode_gap_byteplane_zstd = _compat.encode_gap_byteplane_zstd
++encode_gap_byteplane_zstd_fused_ptr = _compat.encode_gap_byteplane_zstd_fused_ptr
++encode_shard_header = _compat.encode_shard_header
++encode_shard_payload = _compat.encode_shard_payload
++is_equal_u8 = _compat.is_equal_u8
++pack_frame_prefix = _compat.pack_frame_prefix
++prewarm_c_codec = _compat.prewarm_c_codec
++read_exact_into = _compat.read_exact_into
++read_frame = _compat.read_frame
++stream_id_from_bytes = _compat.stream_id_from_bytes
++stream_id_to_bytes = _compat.stream_id_to_bytes
++write_frame = _compat.write_frame
++write_frame_prepacked = _compat.write_frame_prepacked
+diff --git a/setup.py b/setup.py
+index 41c3e8a71c..0d6fb662c2 100644
+--- a/setup.py
++++ b/setup.py
+@@ -18,6 +18,7 @@ setup(
+     },
+     install_requires=_fetch_requirements("requirements.txt"),
+     extras_require={
++        "tpu-delta": ["tpu-weight-sync[sessions]==0.2.0a1"],
+         "fsdp": [
+             "torch>=2.0",
+         ],
+diff --git a/tests/fast/backends/training_utils/test_torch_native_actor.py b/tests/fast/backends/training_utils/test_torch_native_actor.py
+index cc3de8ea8a..7a91385138 100644
+--- a/tests/fast/backends/training_utils/test_torch_native_actor.py
++++ b/tests/fast/backends/training_utils/test_torch_native_actor.py
+@@ -70,6 +70,7 @@ class _Provider(TorchNativeTrainRayActor):
+             data_pad_size_multiplier=1,
+             qkv_format="thd",
+             ci_test=False,
++            update_weight_transfer_mode="broadcast",
+             use_sampling_support_replay=False,
+             score_untrained_samples=False,
+             save_debug_train_data=None,
+@@ -437,6 +438,7 @@ class TestPublishedWeightVersion:
+         actor._published_weight_version = previous_version
+         actor.weight_updater = MagicMock()
+         actor.weight_updater.update_weights.return_value = completed
++        actor.weight_updater.has_pending_sync = False
+         info = SimpleNamespace(rollout_engines=[object()])
+         monkeypatch.setattr(base_module, "print_memory", lambda message: None)
+         monkeypatch.setattr(base_module, "clear_memory", lambda: None)
+@@ -662,3 +664,21 @@ def test_train_forwards_weight_updater_pop_metrics_to_perf_log(monkeypatch: pyte
+     actor.weight_updater = None
+     actor.train(rollout_id=8, rollout_data_ref=None)
+     assert recorded[1]["extra_metrics"] == {}
++
++
++@pytest.mark.parametrize("receipt, remote_stale", [(("id", 7), False), (None, False), (("id", 7), True)])
++def test_delta_requires_matching_receipt_on_every_rank(monkeypatch, receipt, remote_stale):
++    actor = _Provider()
++    actor.weight_updater = MagicMock()
++    actor._delta_candidate = ("id", 7)
++    monkeypatch.setattr(base_module, "get_gloo_group", lambda: None)
++
++    def agree(matches, **kwargs):
++        if remote_stale:
++            matches.fill_(0)
++
++    monkeypatch.setattr(base_module.dist, "all_reduce", agree)
++    actor._prepare_delta_attempt(SimpleNamespace(published_delta=receipt))
++    actor.weight_updater.wait_pending_sync.assert_called_once()
++    assert actor.weight_updater.protocol.invalidate_baseline.called == (remote_stale or receipt is None)
++    assert actor._delta_candidate is None
+diff --git a/tests/fast/backends/training_utils/weight_update/protocols/test_tpu_delta.py b/tests/fast/backends/training_utils/weight_update/protocols/test_tpu_delta.py
+index 63c135c0c7..2abb13976c 100644
+--- a/tests/fast/backends/training_utils/weight_update/protocols/test_tpu_delta.py
++++ b/tests/fast/backends/training_utils/weight_update/protocols/test_tpu_delta.py
+@@ -659,7 +659,7 @@ def test_end_to_end_protocol_and_failure_recovery() -> None:
+             # Single-rank encode failure is wrapped in agree_on_failure_context and triggers clean reset.
+             assert proto.begin_sync(4, lambda **_: iter(()))
+             proto.send_bucket([("w", w1), ("a", a0)])
+-            with patch.object(proto_mod, "_encode_one_task", side_effect=RuntimeError("encode boom")):
++            with patch("tpu_weight_sync.delta.sender._encode_one_task", side_effect=RuntimeError("encode boom")):
+                 with pytest.raises(RanksFailedError, match="encode boom"):
+                     proto.after_base_weights()
+             assert proto._committed_version is None
+@@ -692,7 +692,8 @@ def test_send_bucket_skips_d2h_for_replicated_weights_on_nonzero_rank() -> None:
+
+
+ @pytest.mark.parametrize("placements", [(Replicate(), Shard(0)), (Shard(0), Replicate())])
+-def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
++def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements, monkeypatch):
++    monkeypatch.delenv("TPU_DELTA_SKIP_TOWERS", raising=False)  # FakeStore has no Gloo group.
+     routes = []
+     for rank in range(4):
+         dist.init_process_group("fake", rank=rank, world_size=4, store=FakeStore())
+@@ -718,7 +719,9 @@ def test_hsdp_sends_each_shard_once_and_preserves_the_manifest(placements):
+     assert sorted(routes) == [(0, 0, 2), (0, 2, 2)]
+
+
+-def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts() -> None:
++def test_send_bucket_gathers_only_tp_sharded_dim1_non_experts(monkeypatch) -> None:
++    monkeypatch.delenv("TPU_DELTA_SKIP_TOWERS", raising=False)  # FakeStore has no Gloo group.
++
+     def _cpu_gather(t: torch.Tensor) -> torch.Tensor:
+         return t.redistribute(placements=[Replicate()] * t.device_mesh.ndim).to_local()
+
+@@ -1233,6 +1236,7 @@ def test_abandon_engine_session_and_pending_weight_update_settle() -> None:
+     info = Namespace(snapshot_cell_id_to_hashes={})
+     output = WeightUpdateOutput(weight_version=7, failed_cell_ids=(), pending_weight_update=True)
+     args = Namespace(
++        update_weight_transfer_mode="broadcast",
+         log_inference_engine_weight_checksums=False,
+         debug_train_only=False,
+         debug_rollout_only=False,
+@@ -1272,3 +1276,45 @@ def test_abandon_engine_session_and_pending_weight_update_settle() -> None:
+     with pytest.raises(RuntimeError, match="bg failed"):
+         asyncio.run(failing_pending.settle())
+     assert order == ["abort"]
++
++
++@pytest.mark.parametrize("background", [False, True])
++def test_receipt_requires_successful_publication(background):
++    args = _args()
++    args.run_uuid = "receipt-test"
++    args.check_weight_update_replay_dir = None
++    snapshot = pg_mod.UpdatableEngines([object()], [1], [0], ["c0"], {"c0": "a"})
++    controller = Namespace(
++        start_update_weights=AsyncMock(return_value=snapshot),
++        end_update_weights=AsyncMock(return_value=[]),
++        abort_update_weights=AsyncMock(),
++    )
++    actor = Namespace(update_weights=AsyncMock(), wait_pending_weight_update=AsyncMock())
++    executor = Namespace(set_weight_version=AsyncMock())
++
++    async def attempt(token, expected):
++        actor.update_weights.return_value = WeightUpdateOutput(
++            weight_version=7, failed_cell_ids=(), debug_weight_update_id=token, pending_weight_update=background
++        )
++        pending = await pg_mod.update_weights(args, actor, executor, controller)
++        assert actor.update_weights.call_args.kwargs["info"].published_delta == expected
++        if background:
++            assert (args.run_uuid, None, "rollout") not in pg_mod._delta_receipts
++            await pending.settle()
++
++    async def run():
++        await attempt("one", None)
++        executor.set_weight_version.side_effect = RuntimeError("rejected")
++        with pytest.raises(RuntimeError, match="rejected"):
++            await attempt("two", ("one", 7))
++        executor.set_weight_version.side_effect = None
++        await attempt("three", None)
++        controller.start_update_weights.return_value = pg_mod.UpdatableEngines(
++            [object()], [1], [0], ["c0"], {"c0": "b"}
++        )
++        controller.end_update_weights.side_effect = RuntimeError("failed end")
++        with pytest.raises(RuntimeError, match="failed end"):
++            await attempt("four", None)
++        assert (args.run_uuid, None, "rollout") not in pg_mod._delta_receipts
++
++    asyncio.run(run())
+diff --git a/tests/fast/ray/test_update_weights_ordering.py b/tests/fast/ray/test_update_weights_ordering.py
+index 1ede9f93a7..11f8aaddf1 100644
+--- a/tests/fast/ray/test_update_weights_ordering.py
++++ b/tests/fast/ray/test_update_weights_ordering.py
+@@ -144,6 +144,7 @@ def _orchestration_args(**overrides) -> Namespace:
+         mini_ft_controller_poll_interval=0.01,
+         log_inference_engine_weight_checksums=True,
+         update_weight_engine_request_timeout=5.0,
++        update_weight_transfer_mode="broadcast",
+         check_weight_update_replay_dir=None,
+     )
+     values.update(overrides)
+diff --git a/tests/fast/ray/test_weight_update_replay.py b/tests/fast/ray/test_weight_update_replay.py
+index 2544fa54fd..4117740049 100644
+--- a/tests/fast/ray/test_weight_update_replay.py
++++ b/tests/fast/ray/test_weight_update_replay.py
+@@ -103,6 +103,7 @@ class _Recorder:
+
+ def _args(replay_dir):
+     return SimpleNamespace(
++        update_weight_transfer_mode="broadcast",
+         check_weight_update_replay_dir=None if replay_dir is None else str(replay_dir),
+         log_inference_engine_weight_checksums=False,
+     )
