@@ -16,8 +16,9 @@ import urllib.request
 import uuid
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -41,8 +42,9 @@ def _env_opt_positive_int(name: str) -> int | None:
     return value
 
 
-def _install_payload(target_version: int, timeout_s: float) -> dict[str, Any]:
+def _install_payload(stream_id: str, target_version: int, timeout_s: float) -> dict[str, Any]:
     payload: dict[str, Any] = {
+        "stream_id": stream_id,
         "target_version": target_version,
         "timeout_s": timeout_s,
     }
@@ -146,7 +148,8 @@ class _RegistrationServer:
         self._closing = False
         self._endpoints: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
         self._errors: dict[str, ValueError] = {}
-        self._bg_done: dict[int, dict[int, tuple[bool, str | None]]] = defaultdict(dict)
+        self._bg_expected: tuple[int, int, frozenset[int]] | None = None
+        self._bg_done: dict[int, tuple[bool, str | None]] = {}
         registry_ref = weakref.ref(self)
 
         class _Handler(BaseHTTPRequestHandler):
@@ -258,6 +261,7 @@ class _RegistrationServer:
             "ep_size": ep_size,
             "tp_shard_non_expert": tp_shard_non_expert,
             "supports_relay": supports_relay,
+            "stream_install": body.get("stream_install") is True,
             "expert_layout": expert_layout,
         }
         with self._lock:
@@ -313,10 +317,17 @@ class _RegistrationServer:
                 )
             time.sleep(0.05)
 
+    def expect_bg_done(self, bg_sync_id: int, target_version: int, ranks: set[int]) -> None:
+        """Arm exactly one window before any sender receives the plan."""
+        with self._bg_cond:
+            if self._closing or self._bg_expected is not None or not ranks:
+                raise RuntimeError("cannot arm background completion window")
+            self._bg_expected = (bg_sync_id, target_version, frozenset(ranks))
+
     def record_bg_done(self, body: dict[str, Any]) -> None:
         self._verify_stream_id(body)
         bg_sync_id = _require_non_bool_int(body, "bg_sync_id", min_value=1)
-        _require_non_bool_int(body, "target_version", min_value=1)
+        version = _require_non_bool_int(body, "target_version", min_value=1)
         rank = _require_non_bool_int(body, "rank", min_value=0)
         ok = body.get("ok")
         if not isinstance(ok, bool):
@@ -328,13 +339,18 @@ class _RegistrationServer:
             raise ValueError(f"[tpu-delta] bg_done field 'error' must be str or None, got {error!r}")
         entry = (ok, error)
         with self._lock:
-            existing = self._bg_done[bg_sync_id].get(rank)
+            expected = self._bg_expected
+            if self._closing or expected is None or expected[:2] != (bg_sync_id, version):
+                raise ValueError("stale or mismatched background transfer")
+            if rank not in expected[2]:
+                raise ValueError(f"unexpected background rank {rank}")
+            existing = self._bg_done.get(rank)
             if existing is not None and existing != entry:
                 raise ValueError(
                     f"[tpu-delta] conflicting bg_done for bg_sync_id={bg_sync_id} rank={rank}: "
                     f"existing={existing} new={entry}"
                 )
-            self._bg_done[bg_sync_id][rank] = entry
+            self._bg_done[rank] = entry
             self._bg_cond.notify_all()
 
     def wait_for_bg_done(
@@ -343,13 +359,15 @@ class _RegistrationServer:
         expected_ranks: set[int],
         *,
         timeout_s: float,
-        target_version: int | None = None,
+        target_version: int,
     ) -> None:
-        label = f"v={target_version}" if target_version is not None else f"bg_sync_id={bg_sync_id}"
+        label = f"v={target_version}"
         deadline = time.monotonic() + timeout_s
         with self._lock:
             while True:
-                reports = self._bg_done.get(bg_sync_id, {})
+                if self._bg_expected != (bg_sync_id, target_version, expected_ranks):
+                    raise RuntimeError("background completion window changed or mismatched")
+                reports = self._bg_done
                 for r, (ok, err) in reports.items():
                     if not ok:
                         raise RuntimeError(
@@ -370,7 +388,10 @@ class _RegistrationServer:
 
     def clear_bg_sync(self, bg_sync_id: int) -> None:
         with self._lock:
-            self._bg_done.pop(bg_sync_id, None)
+            if self._bg_expected is not None and self._bg_expected[0] == bg_sync_id:
+                self._bg_expected = None
+                self._bg_done.clear()
+                self._bg_cond.notify_all()
 
     def drop_job(self, job_name: str) -> None:
         with self._lock:
@@ -422,6 +443,50 @@ def _engine_job_name(cell_id: str) -> str:
 Dispatch = Callable[[str, dict[str, dict[str, Any]]], list[str]]
 
 
+@dataclass(frozen=True)
+class TransferPlan(Mapping[str, Any]):
+    """Serializable immutable control data. Legacy mapping reads return independent containers."""
+
+    controller_address: str
+    stream_id: str
+    world_size: int
+    bg_sync_id: int
+    base_version: int
+    target_version: int
+    is_full: bool
+    # Freeze the small registration table once. No tensor data goes through JSON.
+    _lanes: str
+    relay_root_cell_ids: tuple[str, ...] | None
+    skipped_weights: tuple[str, ...]
+
+    @property
+    def endpoints(self) -> dict[str, list[dict[str, Any]]]:
+        return json.loads(self._lanes)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter("endpoints" if k == "_lanes" else k for k in self.__dataclass_fields__)
+
+    def __len__(self) -> int:
+        return len(self.__dataclass_fields__)
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "endpoints":
+            return self.endpoints
+        if key.startswith("_") or key not in self.__dataclass_fields__:
+            raise KeyError(key)
+        value = getattr(self, key)
+        return list(value) if isinstance(value, tuple) else value
+
+
+@dataclass(frozen=True)
+class TransferReceipt:
+    """The installed transport baseline, distinct from the framework policy version."""
+
+    stream_id: str
+    target_version: int
+    cells: tuple[str, ...]
+
+
 class Coordinator:
     """Own one stream on rank zero. Dispatch must return only successful cell IDs.
 
@@ -456,7 +521,8 @@ class Coordinator:
         self.registrar: _RegistrationServer | None = None
         self.endpoints: dict[str, list[dict[str, Any]]] = {}
         self._manifest: dict[str, tuple[tuple[int, ...], str]] = {}
-        self._pending: dict[str, Any] | None = None
+        self._placement: dict[str, tuple] | None = None
+        self._pending: TransferPlan | None = None
         self._installed = False
         self._bg_sync_seq = 0
         self.stream_id = uuid.uuid4().hex
@@ -471,6 +537,7 @@ class Coordinator:
         self.committed_version = None
         self.endpoints.clear()
         self._manifest.clear()
+        self._placement = None
         self._pending = None
         self._installed = False
 
@@ -491,9 +558,10 @@ class Coordinator:
         *,
         weight_shapes: dict[str, list[int]],
         weight_dtypes: dict[str, str],
+        placement: dict[str, tuple] | None = None,
         active_cells: Sequence[str] | None = None,
         may_skip: Callable[[str], bool] | None = None,
-    ) -> dict[str, Any]:
+    ) -> TransferPlan:
         """Register and begin. Only an explicitly frozen weight may be omitted on a delta."""
         if self._pending is not None:
             raise RuntimeError("commit or reset the pending transfer before preparing another")
@@ -503,6 +571,11 @@ class Coordinator:
         if not weight_shapes or weight_shapes.keys() != weight_dtypes.keys():
             raise ValueError("expected matching nonempty shape and dtype manifests")
         manifest = {name: (tuple(shape), weight_dtypes[name]) for name, shape in weight_shapes.items()}
+        if placement is not None and (
+            placement.keys() != manifest.keys()
+            or any(len(lanes) != self.world_size for _, lanes in placement.values())
+        ):
+            raise ValueError("placement must cover every weight and trainer rank")
         # A returning engine may have missed deltas. Rotate all peers together.
         if self.committed_version is not None and not set(cells) <= self.endpoints.keys():
             self.reset()
@@ -510,10 +583,16 @@ class Coordinator:
             if may_skip is not None:
                 raise RuntimeError("full re-anchor requested on a sync that skipped checkpoint towers")
             self._manifest = manifest
+            self._placement = deepcopy(placement)
         elif any(self._manifest.get(k) != v for k, v in manifest.items()) or any(
             may_skip is None or not may_skip(name) for name in self._manifest.keys() - manifest.keys()
         ):
             raise ValueError("weight manifest changed within a stream; reset and send a full update")
+        elif (placement is None) != (self._placement is None) or (
+            placement is not None and any(self._placement[name] != entry for name, entry in placement.items())
+        ):
+            raise ValueError("trainer placement changed within a stream; reset and send a full update")
+        skipped = tuple(sorted(self._manifest.keys() - manifest.keys()))
         try:
             if self.registrar is None:
                 self.registrar = _RegistrationServer(self.bind_ip, stream_id=self.stream_id)
@@ -539,14 +618,16 @@ class Coordinator:
                 _validate_endpoint_modes(
                     self._expert_layout, [ep for eps in self.endpoints.values() for ep in eps]
                 )
+                if any(not ep["stream_install"] for eps in registered.values() for ep in eps):
+                    raise RuntimeError("receiver lacks stream-bound install support; upgrade all peers")
                 cells = alive
-            self._pending = self._begin(cells)
-            return deepcopy(self._pending)
+            self._pending = self._begin(cells, skipped)
+            return self._pending
         except BaseException:
             self.reset()
             raise
 
-    def _begin(self, cells: list[str]) -> dict[str, Any]:
+    def _begin(self, cells: list[str], skipped: tuple[str, ...]) -> TransferPlan:
         assert self.registrar is not None
         is_full = self.committed_version is None
         base_version = FULL_BASE_VERSION if is_full else self.committed_version
@@ -570,17 +651,19 @@ class Coordinator:
         # A broken ring must use direct frames, even if survivors received relay hints.
         self.endpoints = {cell: self.endpoints[cell] for cell in alive}
         self._bg_sync_seq += 1
-        return {
-            "controller_address": self.registrar.address,
-            "stream_id": self.stream_id,
-            "world_size": self.world_size,
-            "bg_sync_id": self._bg_sync_seq,
-            "base_version": base_version,
-            "target_version": target_version,
-            "is_full": is_full,
-            "endpoints": self.endpoints,
-            "relay_root_cell_ids": cells if relay and len(alive) == len(cells) else None,
-        }
+        self.registrar.expect_bg_done(self._bg_sync_seq, target_version, set(expected_senders))
+        return TransferPlan(
+            controller_address=self.registrar.address,
+            stream_id=self.stream_id,
+            world_size=self.world_size,
+            bg_sync_id=self._bg_sync_seq,
+            base_version=base_version,
+            target_version=target_version,
+            is_full=is_full,
+            _lanes=json.dumps(self.endpoints),
+            relay_root_cell_ids=tuple(cells) if relay and len(alive) == len(cells) else None,
+            skipped_weights=skipped,
+        )
 
     def _engine_lanes(self, cell_id: str) -> list[tuple[int, int, int, int]]:
         return [
@@ -596,23 +679,26 @@ class Coordinator:
         ref_lanes = self._engine_lanes(cells[0])
         return all(self._engine_lanes(cell) == ref_lanes for cell in cells[1:])
 
-    def install(self, plan: dict[str, Any]) -> list[str]:
+    def install(self, plan: TransferPlan) -> list[str]:
         """Require installation on every prepared cell, including after partial preparation."""
         if self._pending is None or plan != self._pending or self._installed:
             raise RuntimeError("install requires the current uninstalled plan")
         try:
-            payload = _install_payload(plan["target_version"], self.timeout_s)
-            alive = self._call("tpu_delta.install", {cell: dict(payload) for cell in self.endpoints})
-            self.endpoints = {cell: self.endpoints[cell] for cell in alive}
+            payload = _install_payload(plan.stream_id, plan.target_version, self.timeout_s)
+            alive = self._call("tpu_delta.install", {cell: dict(payload) for cell in plan.endpoints})
+            self.endpoints = plan.endpoints
             self._installed = True
             return alive
         except BaseException:
             self.reset()
             raise
 
-    def commit(self, plan: dict[str, Any]) -> None:
+    def commit(self, plan: TransferPlan) -> TransferReceipt:
         if self._pending is None or plan != self._pending or not self._installed:
             raise RuntimeError("commit requires the current installed plan")
-        self.committed_version = plan["target_version"]
+        assert self.registrar is not None
+        self.registrar.clear_bg_sync(plan.bg_sync_id)
+        self.committed_version = plan.target_version
         self._pending = None
         self._installed = False
+        return TransferReceipt(plan.stream_id, plan.target_version, tuple(plan.endpoints))

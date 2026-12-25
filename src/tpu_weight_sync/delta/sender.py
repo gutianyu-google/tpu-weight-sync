@@ -15,7 +15,7 @@ import threading
 import time
 import zlib
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, NamedTuple
 
@@ -594,20 +594,54 @@ class Sender:
         self.committed_version: int | None = None
         self.snapshots: dict[_SliceKey, np.ndarray] = {}
         self._pending: tuple[str, int, SendResult] | None = None
+        self._placement: dict[str, tuple[tuple[int, ...], torch.dtype, ShardBlock | None, bool]] = {}
+        self._endpoints: dict[str, list[dict[str, Any]]] = {}
+        self.egress_bytes_by_addr: dict[str, int] = {}
 
     def reset(self) -> None:
         self._close_conns()
         self.snapshots.clear()
+        self._placement.clear()
+        self._endpoints.clear()
+        self.egress_bytes_by_addr = {}
         self._pending = None
         self.stream_id = None
         self.committed_version = None
 
     close = reset
 
+    def _check_placement(
+        self,
+        local_weights: list[_LocalWeight],
+        plan: Mapping[str, Any],
+        endpoints: dict[str, list[dict[str, Any]]],
+    ) -> set[str]:
+        """A snapshot's local slice must still refer to the same global elements and lanes."""
+        placement = {name: (tuple(t.shape), t.dtype, block, t.is_meta) for name, t, block in local_weights}
+        skipped = set(plan.get("skipped_weights", ()))
+        if not endpoints or not all(endpoints.values()):
+            raise ValueError("expected nonempty destination cells and lanes")
+        if plan["is_full"]:
+            if skipped:
+                raise ValueError("full transfer cannot skip weights")
+            self._placement = placement
+        else:
+            if self._placement.keys() - placement.keys() != skipped or any(
+                self._placement.get(name) != spec for name, spec in placement.items()
+            ):
+                raise ValueError("source placement changed within a stream; reset and send a full update")
+            if any(self._endpoints.get(cell) != lanes for cell, lanes in endpoints.items()):
+                raise ValueError(
+                    "destination placement changed within a stream; reset and send a full update"
+                )
+        # A removed cell can miss deltas. Never accept its return without a full transfer.
+        self._endpoints = {cell: [dict(lane) for lane in lanes] for cell, lanes in endpoints.items()}
+        return skipped
+
     def send(
         self,
         local_weights: list[_LocalWeight],
-        plan: dict[str, Any],
+        plan: Mapping[str, Any],
         *,
         cancel_event: threading.Event | None = None,
         prof_out: dict[str, float] | None = None,
@@ -633,6 +667,8 @@ class Sender:
         target_addrs = [ep["data_addr"] for ep in target_endpoints]
 
         try:
+            skipped = self._check_placement(local_weights, plan, endpoint_table)
+            self.egress_bytes_by_addr = {}
             result = self._encode_and_send_no_gloo(
                 local_weights,
                 rank=rank,
@@ -648,13 +684,15 @@ class Sender:
             )
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("transfer cancelled before all shards completed")
+            if skipped:
+                result[0].update((key, data) for key, data in self.snapshots.items() if key[0] in skipped)
         except BaseException:
             self.reset()
             raise
         self._pending = (plan["stream_id"], plan["target_version"], result)
         return result
 
-    def commit(self, plan: dict[str, Any], result: SendResult) -> None:
+    def commit(self, plan: Mapping[str, Any], result: SendResult) -> None:
         """Retain snapshots only after all ranks agree that installation succeeded."""
         if (
             self._pending is None
@@ -793,6 +831,7 @@ class Sender:
             prof_out["max_routes_per_key"] = float(max((len(v) for v in routes_by_key.values()), default=0))
         new_snapshots: dict[_SliceKey, np.ndarray] = {}
         sent_counts = {addr: 0 for addr in all_addrs}
+        egress = dict.fromkeys(sent_counts, 0) if prof_out is not None else None
         raw_bytes = 0
         wire_bytes = 0
         dirty_shards = 0
@@ -1037,6 +1076,8 @@ class Sender:
                                 prof_out["send_call_s"] += time.perf_counter() - t_w0
                                 prof_out["n_write_calls"] += 1.0
                         sent_counts[addr] += 1
+                        if egress is not None:
+                            egress[addr] += len(shard_header) + body_len
                     del shard_header, shard_body
                 _fill()
 
@@ -1079,6 +1120,10 @@ class Sender:
             pool.shutdown(wait=True)
             if prof_out is not None:
                 prof_out["pool_join_s"] += time.perf_counter() - t_pj0
+                # Count only successful trainer shard payloads, excluding framing, DONE and relay traffic.
+                assert egress is not None
+                self.egress_bytes_by_addr = egress
+                prof_out["egress_bytes"] = sum(egress.values())
         except BaseException:
             _stop_sender_workers(drain=False)
             pool.shutdown(wait=True, cancel_futures=True)

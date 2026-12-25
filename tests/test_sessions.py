@@ -60,7 +60,7 @@ def test_two_sender_relay_and_direct_deltas():
             )
         )
         senders = [stack.enter_context(closing(Sender(rank=i, world_size=2, timeout_s=5))) for i in range(2)]
-        manifest = dict(weight_shapes={"w": list(source.shape)}, weight_dtypes={"w": "bfloat16"})
+        manifest = {"weight_shapes": {"w": list(source.shape)}, "weight_dtypes": {"w": "bfloat16"}}
         for step in range(3):
             if step == 1:
                 source[-1, 0] = 3.5

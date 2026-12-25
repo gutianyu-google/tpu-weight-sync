@@ -5,11 +5,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from tests.fast.backends.training_utils.weight_update.protocols.test_tpu_delta import _args, _single_rank_dist
-
 from miles.backends.training_utils.weight_update.protocols.tpu_delta import UpdateWeightTpuDelta
 from miles.utils.distributed_utils import RanksFailedError
 from sglang_tpu.rl.weight_sync import tpu_delta_handlers as handlers
+from tests.fast.backends.training_utils.weight_update.protocols.test_tpu_delta import _args, _single_rank_dist
+
 from tpu_weight_sync.delta import Receiver
 
 
@@ -21,8 +21,32 @@ class Engine:
         self.weight = model.weight
         config = SimpleNamespace(quantization=None, dtype=model.weight.dtype)
         runner = SimpleNamespace(model=model, model_config=config)
-        self.context = SimpleNamespace(state={}, runners=[("target", runner)], tp_size=1, tp_rank=0)
+        self.context = SimpleNamespace(
+            state={}, runners=[("target", runner)], tp_size=1, tp_rank=0, register_invalidator=None
+        )
         self.reject = False
+        self.paused = False
+        self.version = None
+
+    async def pause_generation(self, mode):
+        self.paused = True
+
+    async def flush_cache(self):
+        assert self.paused
+
+    async def begin_weight_update(self, selector, sync_base):
+        assert self.paused and sync_base
+        return {"success": True}
+
+    async def end_weight_update(self, expected_lora_checksums=None):
+        assert self.paused
+        return {"success": True}
+
+    async def update_weight_version(self, weight_version):
+        self.version = int(weight_version)
+
+    async def continue_generation(self):
+        self.paused = False
 
     async def get_server_info(self):
         return {"quantization": None, "dtype": "bfloat16"}
@@ -56,6 +80,7 @@ def test_miles_to_sglang():
         assert protocol.begin_sync(step, lambda **_: iter(()))
         protocol.send_bucket([("weight", source)])
         protocol.after_base_weights()
+        assert not engine.paused and engine.version == step
         assert id(engine.weight) == identity
         assert torch.equal(engine.weight.view(torch.uint8), source.view(torch.uint8))
 
@@ -76,7 +101,14 @@ def test_miles_to_sglang():
             source[5, 7] = 0.25
             with pytest.raises(RanksFailedError, match="install"):
                 send(4)
-            engine.reject = False
+            assert engine.paused and engine.version == 3
+            with pytest.raises(RuntimeError, match="quarantined"):
+                send(4)
+            engine.close()
+            engine = Engine()
+            identity = id(engine.weight)
+            protocol.set_target_snapshot({"c0": "replacement"})
+            protocol.connect([engine], [1], [0], ["c0"], None, protocol.required_placement, "all")
             send(4)
             assert protocol.update_weight_metrics["tpu_delta/is_full"] == 1
     finally:

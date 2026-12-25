@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--width", type=int, default=1024)
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
-    rank = int(os.environ.get("LOCAL_RANK", 0))
+    rank = int(os.environ.get("LOCAL_RANK", "0"))
     if not args.cpu:
         import torch_tpu  # noqa: F401
 

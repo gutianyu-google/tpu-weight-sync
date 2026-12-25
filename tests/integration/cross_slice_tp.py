@@ -65,9 +65,11 @@ def run(args, group, stack):
             host = torch.from_numpy(shard.view("i2")).view(torch.bfloat16).to("tpu").cpu()
             np.testing.assert_array_equal(host.view(torch.uint8).numpy(), shard.view("u1"))
             local = [("weight", host, ShardBlock(0, size, rank))]
-            shapes, dtypes = gather_manifest(local, group=group)
+            shapes, dtypes, placement = gather_manifest(local, group=group, include_placement=True)
             plan = broadcast(
-                coordinator.prepare(weight_shapes=shapes, weight_dtypes=dtypes) if channel else None, group
+                coordinator.prepare(weight_shapes=shapes, weight_dtypes=dtypes, placement=placement)
+                if channel else None,
+                group,
             )
             assert plan["is_full"] == (step == 0)
             result = sender.send(local, plan)

@@ -1,12 +1,36 @@
 """Validate the complete set of sources before a receiver can consume a delta."""
 
+import torch
 import torch.distributed as dist
 
 from .sender import _replicated_owner
 
 
-def gather_manifest(local_weights, *, group):
-    """All ranks contribute metadata, even those with only meta placeholders."""
+class ManifestCache:
+    """One ordered trainer stream. Clear on reset and enable on every rank together."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._group = None
+        self._source = None
+        self._result = None
+
+    def _lookup(self, group, source):
+        # Even a rank with unchanged tensors must participate when another rank misses.
+        changed = self._group is not group or self._source != source
+        if dist.get_world_size(group) > 1:
+            vote = torch.tensor(int(changed), dtype=torch.int32, device="cpu")
+            dist.all_reduce(vote, op=dist.ReduceOp.MAX, group=group)
+            changed = bool(vote.item())
+        if changed:
+            self.clear()
+        return self._result
+
+
+def gather_manifest(local_weights, *, group, include_placement=False, cache: ManifestCache | None = None):
+    """Optionally return ownership for Coordinator.prepare. A cache requires a CPU collective group."""
     local = [
         (
             name,
@@ -14,17 +38,32 @@ def gather_manifest(local_weights, *, group):
             str(t.dtype).removeprefix("torch."),
             None if block is None else (block.dim, block.count),
             0 if block is None else block.index,
-            not t.is_meta,
+            {"cpu": True, "meta": False}.get(t.device.type),
         )
         for name, t, block in local_weights
     ]
-    manifests = [None] * dist.get_world_size(group)
-    dist.all_gather_object(manifests, local, group=group)
-    return _validate(manifests)
+    source = (dist.get_rank(), local)
+    if cache is not None and group is None:
+        group = dist.group.WORLD
+    result = cache._lookup(group, source) if cache is not None else None
+    if result is None:
+        manifests = [None] * dist.get_world_size(group)
+        dist.all_gather_object(manifests, source, group=group)
+        if any(rank != slot for slot, (rank, _) in enumerate(manifests)):
+            raise ValueError("manifest group order must match the global trainer ranks")
+        result = _validate([entries for _, entries in manifests], include_placement=True)
+        if cache is not None:
+            cache._group, cache._source, cache._result = group, source, result
+    shapes, dtypes, placement = result
+    if cache is not None:
+        # Public shape lists are mutable. Protect the cached copy from downstream changes.
+        shapes = {name: shape.copy() for name, shape in shapes.items()}
+        dtypes, placement = dtypes.copy(), placement.copy()
+    return (shapes, dtypes, placement) if include_placement else (shapes, dtypes)
 
 
-def _validate(manifests):
-    shapes, dtypes = {}, {}
+def _validate(manifests, *, include_placement=False):
+    shapes, dtypes, placement = {}, {}, {}
     if any(len(rank) != len(manifests[0]) for rank in manifests):
         raise ValueError("weight manifest length mismatch")
     for entries in zip(*manifests, strict=True):
@@ -32,14 +71,20 @@ def _validate(manifests):
         if name in shapes or any(entry[:4] != entries[0][:4] for entry in entries):
             raise ValueError(f"duplicate or inconsistent weight manifest for {name!r}")
         full = list(shape)
+        lanes = tuple((index, present) for *_, index, present in entries)
+        count = 1 if layout is None else layout[1]
+        if any(present is None or not 0 <= index < count for index, present in lanes):
+            raise ValueError(f"invalid host or meta placement for {name!r}")
         if layout is None:
-            if not entries[_replicated_owner(name, len(entries))][5]:
+            if not lanes[_replicated_owner(name, len(entries))][1]:
                 raise ValueError(f"missing replica owner for {name!r}")
         else:
             dim, count = layout
-            owners = sorted(index for *_, index, present in entries if present)
+            owners = sorted(index for index, present in lanes if present)
             if not (0 <= dim < len(full) and 0 < count == len(owners) and owners == list(range(count))):
                 raise ValueError(f"invalid shard coverage for {name!r}: {owners}, layout={layout}")
             full[dim] *= count
         shapes[name], dtypes[name] = full, dtype
-    return shapes, dtypes
+        if include_placement:
+            placement[name] = (layout, lanes)
+    return (shapes, dtypes, placement) if include_placement else (shapes, dtypes)

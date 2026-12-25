@@ -1,9 +1,15 @@
 # tpu-weight-sync
 
 Experimental BF16 weight transfer between TPU trainers and inference engines.
-This repository captures the 0.2.0a1 implementation used for the 122B cross-slice experiment.
+Version 0.2.0a2 includes the [design review](docs/review.html) fixes. Install the same candidate and adapters on every worker. Old receivers lack the required stream-bound install capability.
 
-**Do not deploy with changing shard ownership.** Reset the coordinator and every sender and start with a full transfer after any placement change. The current delta cache can silently retain old weights. Avoid standalone RAW_H2D mode 2 without a chunk loader. Use identical collective settings on every tensor-parallel rank. See the [design review](docs/review.html) for additional limitations and release gates.
+## Transfer contract
+
+1. Have every trainer call `gather_manifest(..., include_placement=True, cache=...)` on the same globally ordered CPU process group. Supply a separate `ManifestCache` on every rank or disable caching everywhere. One changed rank forces everyone to rebuild.
+2. Pass the placement to `Coordinator.prepare` on the leader and broadcast its immutable `TransferPlan`. Each sender checks its local layout and the destination lanes. On placement drift, stop the delta, reset all senders and the coordinator, and export a new full snapshot including frozen towers. Miles invalidates the failed transfer. Retry on a fresh stream.
+3. Collect sender outcomes before calling `install`. The receiver requires the stream ID and target version. Registered streams never reuse a target version. Background reports additionally require the transfer ID and trainer rank.
+4. Keep serving paused through the final model load, postprocessing, session close and policy version update. A mirror version alone does not certify a usable policy. Commit the sender snapshots and coordinator receipt after the framework succeeds. If installation or publication is uncertain, replace affected engines and start with a full transfer. There is no in-place rollback.
+5. Shared-slice ICI remains a separate selectable path. This package implements the cross-slice TBD1 protocol. Use the pre-tiled expert option only with a compatible layout on both sides.
 
 ## Local checks
 
@@ -27,8 +33,9 @@ Install the same package on every trainer and inference worker. The following pa
 
 ## Evidence and design history
 
-- [Design review and release gates](docs/review.html)
-- [Qwen3.5-122B-A10B results](docs/benchmarks/122b-results.html) and [rank-level evidence](docs/benchmarks/122b-evidence.json)
+- [Review fixes and hardware validation](docs/benchmarks/122b-fixed.html)
+- [Original design review and release gates](docs/review.html)
+- [Earlier 0.2.0a1 Qwen3.5-122B-A10B results](docs/benchmarks/122b-results.html) and [rank-level evidence](docs/benchmarks/122b-evidence.json)
 - [Phase 2 session tests](docs/phase2.html) and [device comparisons](docs/benchmarks/phase2-tpu-checks.csv)
 - [Original proposal](docs/design.html) and [Phase 1 validation](docs/validation.html)
 

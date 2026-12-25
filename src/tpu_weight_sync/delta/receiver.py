@@ -9,6 +9,7 @@ dirty tensors (H2D) to the caller's online weight loader.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -419,7 +420,7 @@ class _TensorGate:
     readers mutually exclusive.
     """
 
-    __slots__ = ("owner", "exclusive", "ranges")
+    __slots__ = ("exclusive", "owner", "ranges")
 
     def __init__(self) -> None:
         self.owner: _ActiveSync | None = None
@@ -498,7 +499,7 @@ class Receiver:
         register_endpoint: Callable[..., None] | None = None,
     ) -> None:
         if not isinstance(tp_shard_non_expert, bool):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - Preserve the protocol validation error type.
                 f"tp_shard_non_expert must be a bool, got {tp_shard_non_expert!r}"
             )
         if (
@@ -514,7 +515,9 @@ class Receiver:
         self._agree_across_tp = agree_across_tp
         self._unroll_grouped_expert = unroll_grouped_expert
         self._job_name = job_name
-        self._stream_id: str | None = stream_id
+        self._stream_id = stream_id_from_bytes(stream_id_to_bytes(stream_id))
+        self._registered_stream = self._stream_id if register_with_controller else None
+        self._last_target = 0
         self._committed_version: int | None = None
         self._tp_size = tp_size
         self._tp_rank = tp_rank
@@ -525,7 +528,7 @@ class Receiver:
         self._tp_shard_non_expert = bool(tp_shard_non_expert and tp_size > 1)
         self._transfer_timeout_s = float(transfer_timeout_s)
         if not isinstance(pretiled_experts, bool):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - Preserve the protocol validation error type.
                 f"pretiled_experts must be a bool, got {pretiled_experts!r}"
             )
         self._pretiled_experts = pretiled_experts
@@ -543,6 +546,10 @@ class Receiver:
             if spec.first_expert is not None and not pretiled_experts and unroll_grouped_expert is None:
                 raise ValueError(f"Grouped tensor {name!r} requires an expert unroll hook")
         self._tp_gathered_count = sum(s.gather_on_tp for s in self._specs.values())
+        # A rank with no gathered tensors must still detect a peer with a different manifest.
+        self._coordinate_tp = bool(self._tp_gathered_count) or (
+            self._tp_size > 1 and tp_cpu_group is not None and agree_across_tp is not None
+        )
         if self._tp_gathered_count and (
             self._tp_device_group is None or self._tp_cpu_group is None
         ):
@@ -702,6 +709,7 @@ class Receiver:
                         "ep_size": ep_size,
                         "tp_shard_non_expert": self._tp_shard_non_expert,
                         "supports_relay": True,
+                        "stream_install": True,
                         "expert_layout": self._expert_layout,
                         "data_addr": self._data_addr,
                     },
@@ -834,7 +842,7 @@ class Receiver:
                 try:
                     probe_ws.unbind_weights()
                 except Exception:
-                    pass
+                    logger.debug("Cleanup failed in probe_ws.unbind_weights", exc_info=True)
                 probe_ws.shutdown()
             del probe_dev
 
@@ -877,7 +885,7 @@ class Receiver:
                 try:
                     ws.unbind_weights()
                 except Exception:
-                    pass
+                    logger.debug("Cleanup failed in ws.unbind_weights", exc_info=True)
                 ws.shutdown()
             raise
 
@@ -981,7 +989,7 @@ class Receiver:
                     try:
                         probe_ws.unbind_weights()
                     except Exception:
-                        pass
+                        logger.debug("Cleanup failed in probe_ws.unbind_weights", exc_info=True)
                     probe_ws.shutdown()
                 del staging, staging2
 
@@ -996,9 +1004,7 @@ class Receiver:
         ineligible_local = 0
         for name in names:
             spec = self._specs[name]
-            if name in self._pretiled_names:
-                plain_names.append(name)
-            elif spec.gather_on_tp:
+            if name in self._pretiled_names or spec.gather_on_tp:
                 plain_names.append(name)
             elif _is_ws3d_eligible(spec):
                 nbytes = int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
@@ -1086,7 +1092,7 @@ class Receiver:
                 ws_names.extend(chunk_names)
                 ws_total_bytes += chunk_bytes
                 ws = None
-            except BaseException as exc:  # noqa: BLE001 — fall back unsupported chunk to .to()
+            except BaseException as exc:
                 logger.warning(
                     "[tpu-delta] ws3d chunk init failed for %d tensors (first=%r: %s); "
                     "falling back to .to() for this chunk",
@@ -1101,7 +1107,7 @@ class Receiver:
                     try:
                         ws.unbind_weights()
                     except Exception:
-                        pass
+                        logger.debug("Cleanup failed in ws.unbind_weights", exc_info=True)
                     ws.shutdown()
                 plain_names.extend(chunk_names)
                 chunk_fallback_count += len(chunk_names)
@@ -1139,7 +1145,7 @@ class Receiver:
         if self._raw_h2d_mode == 3:
             try:
                 return self._init_ws3d_mirrors(names, use_pinned=use_pinned)
-            except BaseException as exc:  # noqa: BLE001 — fall back cleanly instead of crashing engine init
+            except BaseException as exc:
                 logger.warning(
                     "[tpu-delta] TPU_DELTA_RAW_H2D=3 WeightSynchronizer init/self-test failed (%s); "
                     "falling back to mode 0 (.to())",
@@ -1150,7 +1156,7 @@ class Receiver:
                     try:
                         chunk.ws.unbind_weights()
                     except Exception:
-                        pass
+                        logger.debug("Cleanup failed in chunk.ws.unbind_weights", exc_info=True)
                     chunk.ws.shutdown()
                 self._ws_chunks.clear()
                 self._ws_names.clear()
@@ -1182,7 +1188,7 @@ class Receiver:
 
             self._selftest_batch_transfer(bt_mod, eligible_dtypes)
             bt = bt_mod
-        except BaseException as exc:  # noqa: BLE001 — fall back cleanly instead of crashing engine init
+        except BaseException as exc:
             logger.warning(
                 "[tpu-delta] TPU_DELTA_RAW_H2D=%d batch_transfer_h2d init/self-test failed (%s); "
                 "falling back to .to()",
@@ -1228,7 +1234,7 @@ class Receiver:
                 ws_raw_bufs = self._init_weight_synchronizer(names, phys_by_words)
                 if ws_raw_bufs is None:
                     self._raw_h2d_mode = 1 if bt is not None else 0
-            except BaseException as exc:  # noqa: BLE001 — fall back cleanly to mode 1 or 0
+            except BaseException as exc:
                 fallback_mode = 1 if bt is not None else 0
                 logger.warning(
                     "[tpu-delta] TPU_DELTA_RAW_H2D=2 WeightSynchronizer init/self-test failed (%s); "
@@ -1517,7 +1523,7 @@ class Receiver:
                         target_version=active.target_version,
                         payload=hops_prefix + item.done_bytes,
                     )
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 self._close_relay_sock()
                 if not self._is_shutting_down():
                     logger.exception(
@@ -1557,7 +1563,7 @@ class Receiver:
                 f"receiver expects {self._expert_layout!r}, got {expert_layout!r}"
             )
         if not isinstance(is_full, bool):
-            raise ValueError(f"is_full must be a bool, got {is_full!r}")
+            raise ValueError(f"is_full must be a bool, got {is_full!r}")  # noqa: TRY004 - Preserve the protocol validation error type.
         if relay_next_addr is not None:
             if not is_full:
                 raise ValueError("relay_next_addr is only supported for full syncs")
@@ -1596,6 +1602,10 @@ class Receiver:
                 raise RuntimeError(
                     f"tpu-delta receiver {self._job_name}/{self._tp_rank} is still copying weights (H2D)"
                 )
+            if self._registered_stream is not None and stream_id != self._registered_stream:
+                raise ValueError("Receiver stream mismatch: register a new receiver before changing streams")
+            if stream_id == self._stream_id and target_version <= self._last_target:
+                raise ValueError(f"target_version must advance beyond {self._last_target} on this stream")
             if is_full:
                 if base_version != FULL_BASE_VERSION:
                     raise ValueError(
@@ -1633,6 +1643,9 @@ class Receiver:
                 decode_unlock=_env_flag("TPU_DELTA_DECODE_UNLOCK"),
                 relay_next_addr=relay_next_addr,
             )
+            # A controller retries failed rounds on a fresh registration. Fence even aborted attempts.
+            if self._registered_stream is not None:
+                self._last_target = target_version
 
     def invalidate(self) -> None:
         """Discard the idle mirror's baseline after a failed downstream load."""
@@ -1740,7 +1753,7 @@ class Receiver:
                     saw_done = True
                 else:
                     raise ValueError(f"Unknown TBD1 message type {msg_type}")
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             if self._is_shutting_down() or self._is_client_aborted(sock):
                 return
             logger.exception(
@@ -1802,13 +1815,13 @@ class Receiver:
         meta, body = decode_shard_payload(payload)
         name = meta["name"]
         if not isinstance(name, str):
-            raise ValueError(f"Shard name must be a string, got {type(name).__name__}")
+            raise ValueError(f"Shard name must be a string, got {type(name).__name__}")  # noqa: TRY004 - Preserve the protocol validation error type.
         spec = self._specs.get(name)
         if spec is None:
             raise KeyError(f"Unknown tensor {name!r} in TBD1 shard")
         dtype_name = meta["dtype"]
         if not isinstance(dtype_name, str):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - Preserve the protocol validation error type.
                 f"Shard dtype for {name!r} must be a string, got {type(dtype_name).__name__}"
             )
         if dtype_name.removeprefix("torch.") != str(spec.dtype).removeprefix("torch."):
@@ -2215,7 +2228,7 @@ class Receiver:
                     try:
                         bt.await_all(futs)
                     except Exception:
-                        pass
+                        logger.debug("Cleanup failed in bt.await_all", exc_info=True)
                 raise
             for name in list(raw_dsts):
                 spec = self._specs[name]
@@ -2318,7 +2331,7 @@ class Receiver:
                         try:
                             bt.await_all(futs)
                         except Exception:
-                            pass
+                            logger.debug("Cleanup failed in bt.await_all", exc_info=True)
                     raise
                 for name in list(raw_dsts):
                     spec = self._specs[name]
@@ -2420,10 +2433,37 @@ class Receiver:
             prof_stats["gather_ag_s"] += t_ag_done - t_agree_done
         return [(self._specs[name].name, result_map.pop(name)) for name in names]
 
+    def validate_install(self, *, stream_id: str, target_version: int) -> None:
+        """Reject stale control messages before the loader arms failure handling."""
+        with self._cond:
+            self._check_install_locked(stream_id, target_version)
+
+    def _check_install_locked(self, stream_id: str, target_version: int) -> _ActiveSync:
+        if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
+            raise ValueError(f"Invalid target_version: {target_version!r}")
+        active = self._active_sync
+        if active is None or active.target_version != target_version:
+            raise RuntimeError(
+                f"tpu_delta.install target_version={target_version} has no matching active begin_receive"
+            )
+        if stream_id_to_bytes(stream_id) != active.stream_bytes:
+            raise ValueError("tpu_delta.install stream_id mismatch")
+        return active
+
+    def _gather_layout_digest(self) -> bytes:
+        # Include clean tensors: a remote dirty shard can add any of them to the union.
+        layout = [
+            (name, spec.global_shape, spec.local_shape, str(spec.dtype))
+            for name, spec in self._specs.items()
+            if spec.gather_on_tp
+        ]
+        return hashlib.sha256(json.dumps(layout).encode()).digest()
+
     @torch.no_grad()
     def install(
         self,
         *,
+        stream_id: str,
         target_version: int,
         timeout_s: float | None = None,
         load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None] | None = None,
@@ -2436,7 +2476,6 @@ class Receiver:
         fail while loading the returned final chunk must retire the receiver or force a full sync.
         """
         t0 = time.perf_counter()
-        stream_id = ""
         dirty_names: list[str] = []
         wire_bytes = 0
         decode_s = 0.0
@@ -2473,10 +2512,6 @@ class Receiver:
         close_relay = False
         local_error: BaseException | None = None
         try:
-            if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
-                raise ValueError(
-                    f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
-                )
             if type(h2d_chunk_bytes) is not int or h2d_chunk_bytes <= 0:
                 raise ValueError(
                     f"h2d_chunk_bytes must be a positive integer, got {h2d_chunk_bytes!r}"
@@ -2497,11 +2532,7 @@ class Receiver:
             deadline = time.monotonic() + deadline_s
 
             with self._cond:
-                active = self._active_sync
-                if active is None or active.target_version != target_version:
-                    raise RuntimeError(
-                        f"tpu_delta.install target_version={target_version} has no matching active begin_receive"
-                    )
+                active = self._check_install_locked(stream_id, target_version)
                 while True:
                     if self._shutdown:
                         self._active_sync = None
@@ -2607,7 +2638,7 @@ class Receiver:
         h2d_ok = False
         commit_error: BaseException | None = None
         try:
-            if self._tp_gathered_count:
+            if self._coordinate_tp:
                 # Agree on gather names, chunk config, and whether any rank has local tensors so
                 # every TP rank enters the exact same lockstep collectives (no asymmetric hang).
                 local_gather_dirty = [
@@ -2628,6 +2659,10 @@ class Receiver:
                             h2d_chunk_bytes,
                             load_chunk is not None,
                             bool(local_dirty_names),
+                            batch_ag,
+                            self._gather_layout_digest(),
+                            stream_id,
+                            target_version,
                         ),
                     )
                 except BaseException:
@@ -2642,6 +2677,10 @@ class Receiver:
                     raise ValueError(
                         "TP ranks disagreed on tpu_delta.install chunk settings: "
                         f"h2d_chunk_bytes={chunk_bytes_set}, has_load_chunk={load_chunk_flags}"
+                    )
+                if len({s[4:] for s in per_rank_state}) != 1:
+                    raise ValueError(
+                        "TP ranks disagreed on batch all-gather, layout, stream or version"
                     )
                 agreed_gather_names = sorted({n for s in per_rank_state for n in s[0]})
                 any_local = any(s[3] for s in per_rank_state)
@@ -2694,16 +2733,19 @@ class Receiver:
                 and self._ws_name_set.issubset(local_dirty_names)
                 and (load_chunk is None or self._ws_total_bytes <= h2d_chunk_bytes)
             )
+            # Mode 2 handles only complete groups. Sparse updates use ordinary H2D.
+            rem_local_names = [
+                n
+                for n in local_dirty_names
+                if n not in self._pretiled_names
+                and not ((use_ws_all or dirty_ws_chunks) and n in self._ws_name_set)
+            ]
             if load_chunk is None:
-                rem_local_names = [
-                    n
-                    for n in local_dirty_names
-                    if n not in self._ws_name_set and n not in self._pretiled_names
-                ]
                 gather_chunks = [agreed_gather_names] if agreed_gather_names else []
                 local_chunks = [rem_local_names] if rem_local_names else []
                 chunk_count = (
                     len(gather_chunks)
+                    + int(use_ws_all)
                     + len(dirty_ws_chunks)
                     + len(local_chunks)
                     + int(bool(dirty_pretiled_names))
@@ -2717,7 +2759,7 @@ class Receiver:
                             prof_stats=prof_stats,
                         )
                     )
-                if dirty_ws_chunks or local_chunks or dirty_pretiled_names:
+                if use_ws_all or dirty_ws_chunks or local_chunks or dirty_pretiled_names:
                     t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
                     if dirty_ws_chunks:
                         for ws_chunk in dirty_ws_chunks:
@@ -2750,15 +2792,6 @@ class Receiver:
                 # return the last gather chunk so plugin_weight_update still receives weights.
                 gather_chunks = _split_h2d_chunks(
                     agreed_gather_names, self._specs, h2d_chunk_bytes
-                )
-                rem_local_names = (
-                    [
-                        n
-                        for n in local_dirty_names
-                        if n not in self._ws_name_set and n not in self._pretiled_names
-                    ]
-                    if (use_ws_all or dirty_ws_chunks or self._pretiled_names)
-                    else local_dirty_names
                 )
                 local_chunks = _split_h2d_chunks(
                     rem_local_names, self._specs, h2d_chunk_bytes
@@ -2892,8 +2925,8 @@ class Receiver:
                             dirty_pretiled_names, prof_stats=prof_stats
                         )
             h2d_ok = True
-        except BaseException as exc:  # noqa: BLE001 — agreed across TP before committing version
-            if already_agreed_failure or not self._tp_gathered_count:
+        except BaseException as exc:
+            if already_agreed_failure or not self._coordinate_tp:
                 raise
             commit_error = exc
         finally:
@@ -2902,7 +2935,7 @@ class Receiver:
                     try:
                         # Drain queued H2D DMAs before shutdown() frees pinned _mirror.
                         self._sync_device()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         logger.exception(
                             "tpu-delta receiver %s/%d failed draining device after H2D error",
                             self._job_name,
@@ -2920,7 +2953,7 @@ class Receiver:
                         f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
                     )
         per_commit: list[Any] | None = None
-        if self._tp_gathered_count:
+        if self._coordinate_tp:
             commit_state = (
                 (
                     self._tp_rank,
@@ -2959,6 +2992,8 @@ class Receiver:
                     f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
                 )
             self._stream_id = stream_id
+            # Standalone receivers can retry an uncommitted round or re-anchor on another stream.
+            self._last_target = target_version
             self._committed_version = target_version
 
         if self._tp_rank == 0:
@@ -3070,11 +3105,11 @@ class Receiver:
                 try:
                     server.shutdown()
                 except Exception:
-                    pass
+                    logger.debug("Cleanup failed in server.shutdown", exc_info=True)
             try:
                 server.server_close()
             except Exception:
-                pass
+                logger.debug("Cleanup failed in server.server_close", exc_info=True)
         self._abort_relay_sock()
         relay_thread = self._relay_thread
         if relay_thread is not None:
@@ -3099,13 +3134,13 @@ class Receiver:
             try:
                 ws.unbind_weights()
             except Exception:
-                pass
+                logger.debug("Cleanup failed in ws.unbind_weights", exc_info=True)
             ws.shutdown()
         for chunk in ws_chunks:
             try:
                 chunk.ws.unbind_weights()
             except Exception:
-                pass
+                logger.debug("Cleanup failed in chunk.ws.unbind_weights", exc_info=True)
             chunk.ws.shutdown()
 
 
