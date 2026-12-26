@@ -1,0 +1,170 @@
+diff --git a/actor_probe.py b/actor_probe.py
+--- a/actor_probe.py
++++ b/actor_probe.py
+@@ -9,29 +9,33 @@
+
+ from miles.utils.distributed_utils import get_gloo_group
+ from miles.utils.timer import Timer
++from static_ep import LAYERS
+
+ ROWS = int(os.environ["TPU_DELTA_BENCH_ROWS"])
+ PROFILE = os.environ["TPU_DELTA_BENCH_PROFILE"] == "1"
+ _phase = None
+ LAYER_ROWS = (
+-    81920, 65536, 98304, 98304, 131072, 65536, 65536, 65536,
+-    81920, 81920, 65536, 65536, 131072, 65536, 81920, 98304,
+-    65536, 131072, 65536, 131072, 65536, 81920, 81920, 98304,
+-    98304, 98304, 131072, 98304, 65536, 98304, 98304, 65536,
+-    98304, 81920, 98304, 98304, 98304, 98304, 98304, 65536,
+-    65536, 65536, 131072, 98304, 65536, 65536, 65536, 98304,
++    65536, 49152, 49152, 49152, 81920, 49152, 65536, 49152,
++    49152, 49152, 49152, 49152, 81920, 49152, 49152, 49152,
++    49152, 49152, 49152, 49152, 49152, 49152, 49152, 81920,
++    49152, 49152, 81920, 81920, 49152, 49152, 49152, 49152,
++    49152, 65536, 49152, 49152, 49152, 49152, 49152, 49152,
++    49152, 49152, 81920, 49152, 49152, 49152, 49152, 49152,
+ )
++LOGICAL_IDS = torch.tensor([p.order for p in LAYERS], dtype=torch.long, device="cpu")
+
+
+ def set_buffers(model, dispatcher_type):
+     """Only the benchmark's 48-layer EP32 graph is supported."""
+-    if ROWS != max(LAYER_ROWS):
+-        raise ValueError("Expected the 131072-row EP32 benchmark")
+-    for layer, rows in zip(model.layers.values(), LAYER_ROWS, strict=True):
++    if ROWS != max(LAYER_ROWS) or dist.get_world_size() != 32:
++        raise ValueError("Expected the 81920-row EP32 benchmark")
++    for layer, rows, placement in zip(model.layers.values(), LAYER_ROWS, LAYERS, strict=True):
+         dispatcher, = (m for m in layer.modules() if isinstance(m, dispatcher_type))
+         if dispatcher.capacity_factor is not None:
+             raise ValueError("Per-layer buffers require the uncapped dispatcher")
+         dispatcher.bench_rows = rows
++        slots = torch.tensor(placement.inverse(), dtype=torch.int32, device=next(layer.parameters()).device)
++        dispatcher.register_buffer("physical_slots", slots, persistent=False)
+
+
+ def begin(step):
+@@ -80,7 +84,7 @@
+     dist.all_reduce(delta, group=get_gloo_group())
+     if delta.shape != (48, 256) or not torch.all(delta.sum(1) == 524288) or torch.any(delta < 0):
+         raise RuntimeError(f"Expected all 32 x 2048 x 8 routes in each of 48 layers, saw {delta.shape} {delta.sum(1)}")
+-    by_rank = delta.reshape(48, 32, 8).sum(2)
++    by_rank = delta.gather(1, LOGICAL_IDS).reshape(48, 32, 8).sum(2)
+     peak = int(by_rank.max())
+     if dist.get_rank() == 0:
+         print("[actor-routes] " + json.dumps([step, ROWS, peak, by_rank.max(1).values.int().tolist()]), flush=True)
+@@ -98,7 +102,7 @@
+     index = getattr(shard, "step", 0)
+     shard.step = index + 1
+     path = Path(os.environ["TPU_DELTA_BENCH_INPUTS"]) / f"{rank}-{index}.pt"
+-    if ROWS == 524288:
++    if os.environ["TPU_DELTA_SYNC_CAPTURE"] == "save":
+         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+         torch.save(data, path)
+         return data
+diff --git a/miles/backends/torchtitan_utils/allgather_token_dispatcher.py b/miles/backends/torchtitan_utils/allgather_token_dispatcher.py
+--- a/miles/backends/torchtitan_utils/allgather_token_dispatcher.py
++++ b/miles/backends/torchtitan_utils/allgather_token_dispatcher.py
+@@ -121,7 +121,9 @@
+         num_local_experts = self.num_experts // ep_mesh.size()
+         x_all_TD = funcol.all_gather_tensor_autograd(x_TD, 0, ep_mesh)
+         scores_all_TK = funcol.all_gather_tensor_autograd(topk_scores_TK, 0, ep_mesh)
+-        expert_ids_all_N = funcol.all_gather_tensor(topk_expert_ids_TK.to(torch.int32), 0, ep_mesh).view(-1)
++        ids = topk_expert_ids_TK.to(torch.int32)
++        physical = torch.index_select(self.physical_slots, 0, ids.reshape(-1)).view_as(ids)
++        expert_ids_all_N = funcol.all_gather_tensor(physical, 0, ep_mesh).view(-1)
+
+         is_valid_N = None
+         if valid_tokens_T is not None and self._capacity(x_TD.shape[0], ep_mesh.size()) < expert_ids_all_N.shape[0]:
+diff --git a/miles/backends/torchtitan_utils/components.py b/miles/backends/torchtitan_utils/components.py
+--- a/miles/backends/torchtitan_utils/components.py
++++ b/miles/backends/torchtitan_utils/components.py
+@@ -18,8 +18,8 @@
+         pass
+
+     def _load_checkpoint(self, states, checkpoint_id, *, from_hf, from_quantized):
+-        if not from_hf:
+-            return super()._load_checkpoint(states, checkpoint_id, from_hf=from_hf, from_quantized=from_quantized)
++        if not from_hf or from_quantized:
++            raise ValueError("Static EP benchmark requires a fresh BF16 HF checkpoint")
+
+         assert self.sd_adapter is not None
+         state_dict = self._flattened_model_states_sd(states)
+@@ -39,9 +39,11 @@
+                 hf_state = {k: v for k, v in hf_state.items() if k in available}
+
+         reader = self.sd_adapter.get_hf_storage_reader(checkpoint_id, from_quantized)
+-        if type(reader) is HuggingFaceStorageReader:
+-            # mmap + one thread per rank is a stream of small FUSE reads on gcsfuse; pread exact ranges instead
+-            reader = PreadHuggingFaceStorageReader(checkpoint_id)
++        from static_ep import WEIGHTS
++
++        if type(reader) is not HuggingFaceStorageReader or WEIGHTS.keys() - hf_state.keys():
++            raise ValueError("Static placement requires the complete HF expert checkpoint")
++        reader = PreadHuggingFaceStorageReader(checkpoint_id)
+         # ours (dapo1k #16/#20): MILES_DK_LOCAL_PLAN=1 -> every rank plans and reads its own shards (no_dist): no gather
+         # of all ranks' plans to rank 0, no scatter, no closing all-reduce (512 ranks: minutes on rank 0). The HF
+         # checkpoint holds one chunk per tensor and every rank reads the headers itself, so local plans are complete.
+diff --git a/miles/backends/torchtitan_utils/pread_hf_reader.py b/miles/backends/torchtitan_utils/pread_hf_reader.py
+--- a/miles/backends/torchtitan_utils/pread_hf_reader.py
++++ b/miles/backends/torchtitan_utils/pread_hf_reader.py
+@@ -15,6 +15,7 @@
+ from concurrent.futures import ThreadPoolExecutor
+
+ import torch
++from static_ep import WEIGHTS
+ from torch.distributed.checkpoint import HuggingFaceStorageReader
+ from torch.futures import Future
+
+@@ -67,6 +68,15 @@
+                     r0, nrows = (req.storage_offsets[0], req.lengths[0]) if shape else (0, 1)
+                     buf = bytearray(nrows * row)
+                     view = memoryview(buf)
++                    placement = WEIGHTS.get(req.storage_index.fqn)
++                    if placement is not None:
++                        if shape[0] != 256 or r0 % 8 or nrows != 8:
++                            raise ValueError("Expected eight whole experts per rank")
++                        for slot, logical in enumerate(placement.order[r0 : r0 + nrows]):
++                            target = view[slot * row : (slot + 1) * row]
++                            jobs.append((fds[name], target, base + start + logical * row))
++                        items.append((req, buf, shape, nrows))
++                        continue
+                     lo = base + start + r0 * row
+                     for c in range(0, len(buf), _CHUNK):
+                         jobs.append((fds[name], view[c : c + _CHUNK], lo + c))
+diff --git a/miles/backends/training_utils/weight_update/protocols/tpu_delta.py b/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
+--- a/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
++++ b/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
+@@ -1476,7 +1476,10 @@
+
+     def _get_sender(self) -> Sender:
+         if self._sender is None:
++            from static_ep import WEIGHTS
++
+             self._sender = Sender(
++                expert_placements=WEIGHTS,
+                 rank=dist.get_rank() if dist.is_initialized() else 0,
+                 world_size=dist.get_world_size() if dist.is_initialized() else 1,
+                 timeout_s=self.args.update_weight_engine_request_timeout,
+diff --git a/static_ep.py b/static_ep.py
+new file mode 100644
+--- /dev/null
++++ b/static_ep.py
+@@ -0,0 +1,17 @@
++"""Fixed checkpoint, dispatcher and wire mapping for the 48-layer benchmark."""
++
++import hashlib
++import json
++from pathlib import Path
++
++from tpu_weight_sync.delta.placement import ExpertPlacement
++
++raw = Path(__file__).with_name("expert_order.json").read_bytes()
++if hashlib.sha256(raw).hexdigest() != "fa6abcbad089f1af260f39296a541ed924def635f88456211ea83bbe74be7cac":
++    raise ValueError("Expected the frozen EP32 calibration on every trainer")
++LAYERS = tuple(ExpertPlacement(tuple(row)) for row in json.loads(raw))
++WEIGHTS = {
++    f"model.language_model.layers.{i}.mlp.experts.{projection}": placement
++    for i, placement in enumerate(LAYERS)
++    for projection in ("gate_up_proj", "down_proj")
++}

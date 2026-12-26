@@ -48,6 +48,7 @@ from tpu_weight_sync.delta.coordinator import (
     _parse_host_port,
     _validate_endpoint_modes,
 )
+from tpu_weight_sync.delta.placement import ExpertPlacement
 
 logger = logging.getLogger(__name__)
 
@@ -577,6 +578,7 @@ class Sender:
         timeout_s: float,
         expert_layout: str = _EXPERT_LAYOUT_ROW_MAJOR,
         numa_cfg: _NumaPinConfig | None = None,
+        expert_placements: Mapping[str, ExpertPlacement] | None = None,
     ) -> None:
         if not 0 <= rank < world_size:
             raise ValueError(f"invalid rank {rank} for world size {world_size}")
@@ -587,6 +589,7 @@ class Sender:
         self.timeout_s = timeout_s
         self._expert_layout = expert_layout
         self._numa_cfg = numa_cfg
+        self._expert_placements = dict(expert_placements or {})
         self._conns: dict[str, socket.socket] = {}
         self._conns_lock = threading.Lock()
         self._sndbuf_logged = False
@@ -622,6 +625,8 @@ class Sender:
         if not endpoints or not all(endpoints.values()):
             raise ValueError("expected nonempty destination cells and lanes")
         if plan["is_full"]:
+            if self._expert_placements.keys() - placement.keys():
+                raise ValueError("Missing mapped weights in full transfer")
             if skipped:
                 raise ValueError("full transfer cannot skip weights")
             self._placement = placement
@@ -789,15 +794,22 @@ class Sender:
                 raise ValueError(f"invalid shard block for {name!r}: {block!r}")
             gshape = _full_shape(local_tensor, block)
             dtype_name = str(local_tensor.dtype).removeprefix("torch.")
-            for addr, src_slice, dst_slice in _route_shard(
-                name=name,
-                local_tensor=local_tensor,
-                block=block,
-                global_shape=gshape,
-                rank=rank,
-                endpoints=all_endpoints,
-                world_size=world_size,
-            ):
+            placement = self._expert_placements.get(name)
+            if placement is not None:
+                if not _is_grouped_expert(name, gshape) or len(placement.order) != gshape[0]:
+                    raise ValueError(f"Invalid expert placement for {name}")
+                routes = () if local_tensor.is_meta else placement.routes(block, all_endpoints)
+            else:
+                routes = _route_shard(
+                    name=name,
+                    local_tensor=local_tensor,
+                    block=block,
+                    global_shape=gshape,
+                    rank=rank,
+                    endpoints=all_endpoints,
+                    world_size=world_size,
+                )
+            for addr, src_slice, dst_slice in routes:
                 key = (name, src_slice, dst_slice)
                 routes_by_key[key].append(addr)
                 if key not in encode_jobs:

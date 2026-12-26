@@ -41,6 +41,7 @@ The launcher keeps the Ray head alive until service parents report their exit st
 
 ## Evidence and design history
 
+- [Qwen3.5 122B static expert placement and TPU kernel profiles](docs/benchmarks/122b-balance.html) · [Measurements](docs/benchmarks/122b-balance-evidence.json) · For a fresh BF16 checkpoint, follow the [patch order and map generation instructions](docs/benchmarks/122b-balance.html#recipe) before using [balanced.sh](benchmarks/qwen35_122b/balanced.sh).
 - [Qwen3.5 122B local expert export, buffer sizing and 32-chip results](docs/benchmarks/122b-sync.html) · [Measurements](docs/benchmarks/122b-sync-evidence.json) · Apply [export](benchmarks/qwen35_122b/miles-local-experts.patch) and [layer buffers](benchmarks/qwen35_122b/miles-layer-buffers.patch) after the actor patches below, then use the [live preset](benchmarks/qwen35_122b/local-experts.sh).
 - [Qwen3.5 122B actor profile, MFU audit and optimized 32-chip recipe](docs/benchmarks/122b-actor.html) · [Measurements](docs/benchmarks/122b-actor-evidence.json) · Benchmark-only patches for [Miles](benchmarks/qwen35_122b/miles-actor-ep32.patch) and [TorchTitan](benchmarks/qwen35_122b/torchtitan-actor-ep32.patch)
 - [32-chip Qwen3.5 122B rerun and recipe comparison](docs/benchmarks/122b-drain32.html) · [Throughput preset for RUN_ENV](benchmarks/qwen35_122b/throughput.sh) · [Step profiles and shutdown](docs/benchmarks/122b-drain32-profile.json) · [Rank checks and timings](docs/benchmarks/122b-drain32-evidence.json)
