@@ -1,0 +1,75 @@
+--- a/actor_probe.py
++++ b/actor_probe.py
+@@ -13,6 +13,25 @@
+ ROWS = int(os.environ["TPU_DELTA_BENCH_ROWS"])
+ PROFILE = os.environ["TPU_DELTA_BENCH_PROFILE"] == "1"
+ _phase = None
++LAYER_ROWS = (
++    81920, 65536, 98304, 98304, 131072, 65536, 65536, 65536,
++    81920, 81920, 65536, 65536, 131072, 65536, 81920, 98304,
++    65536, 131072, 65536, 131072, 65536, 81920, 81920, 98304,
++    98304, 98304, 131072, 98304, 65536, 98304, 98304, 65536,
++    98304, 81920, 98304, 98304, 98304, 98304, 98304, 65536,
++    65536, 65536, 131072, 98304, 65536, 65536, 65536, 98304,
++)
++
++
++def set_buffers(model, dispatcher_type):
++    """Only the benchmark's 48-layer EP32 graph is supported."""
++    if ROWS != max(LAYER_ROWS):
++        raise ValueError("Expected the 131072-row EP32 benchmark")
++    for layer, rows in zip(model.layers.values(), LAYER_ROWS, strict=True):
++        dispatcher, = (m for m in layer.modules() if isinstance(m, dispatcher_type))
++        if dispatcher.capacity_factor is not None:
++            raise ValueError("Per-layer buffers require the uncapped dispatcher")
++        dispatcher.bench_rows = rows
+
+
+ def begin(step):
+@@ -49,9 +68,10 @@
+
+ def check_routes(trainer, step):
+     """Fail the entire job before applying gradients if any routed row was omitted."""
+-    if ROWS == 524288 and not PROFILE:
+-        return
+-    routers = [m.tokens_per_expert_E for m in trainer.model_parts[0].modules() if hasattr(m, "tokens_per_expert_E")]
++    routers = []
++    for layer in trainer.model_parts[0].layers.values():
++        router, = (m for m in layer.modules() if hasattr(m, "tokens_per_expert_E"))
++        routers.append(router.tokens_per_expert_E)
+     counts = torch.stack([t.to_local() if isinstance(t, DTensor) else t for t in routers])
+     current = counts.detach().to("cpu", copy=True)
+     previous = getattr(trainer, "_last_route_counts", 0)
+@@ -64,8 +84,9 @@
+     peak = int(by_rank.max())
+     if dist.get_rank() == 0:
+         print("[actor-routes] " + json.dumps([step, ROWS, peak, by_rank.max(1).values.int().tolist()]), flush=True)
+-    if peak > ROWS:
+-        raise RuntimeError(f"EP rank needs {peak} rows, exceeding {ROWS}. Stopped before optimizer step.")
++    for layer, (used, limit) in enumerate(zip(by_rank.amax(1).tolist(), LAYER_ROWS, strict=True)):
++        if used > limit:
++            raise RuntimeError(f"Layer {layer} needs {used} rows, exceeding {limit}. Stopped before optimizer step.")
+
+
+ def shard(data, rank):
+--- a/miles/backends/torchtitan_utils/trainer.py
++++ b/miles/backends/torchtitan_utils/trainer.py
+@@ -103,6 +103,7 @@
+         self.engine.initialize(hf_assets_path=config.hf_assets_path)
+         self.parallelism = self.engine.parallelism_context
+         self.model_parts = self.engine.model_parts
++        actor_probe.set_buffers(self.model_parts[0], AllGatherTokenDispatcher)
+         if not platforms.current_platform.premul_sum_reduce:
+             _force_sum_reduction(self.model_parts)
+         if config.true_on_policy:
+--- a/miles/backends/torchtitan_utils/allgather_token_dispatcher.py
++++ b/miles/backends/torchtitan_utils/allgather_token_dispatcher.py
+@@ -163,7 +163,7 @@
+         num_rows = sort_ids_N.shape[0]
+         capacity = self._capacity(tokens_per_rank, ep_size)
+         if capacity == num_rows:
+-            return torch.argsort(sort_ids_N, stable=True)[:actor_probe.ROWS].to(torch.int32)
++            return torch.argsort(sort_ids_N, stable=True)[:self.bench_rows].to(torch.int32)
+         rows_N = torch.arange(num_rows, dtype=torch.int32, device=sort_ids_N.device)
+         rank_N, k_N = rows_N // (tokens_per_rank * self.top_k), rows_N % self.top_k
+         token_N = rows_N // self.top_k % tokens_per_rank

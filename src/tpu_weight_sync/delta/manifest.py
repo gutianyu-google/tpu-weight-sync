@@ -3,7 +3,34 @@
 import torch
 import torch.distributed as dist
 
-from .sender import _replicated_owner
+from .sender import ShardBlock, _replicated_owner
+
+
+def singleton_fsdp_expert_block(tensor):
+    """Recognize whole experts on a singleton FSDP axis followed by EP."""
+    from torch.distributed.tensor import DTensor, Shard
+    from torch.distributed.tensor.placement_types import _StridedShard
+
+    if not isinstance(tensor, DTensor) or tensor.ndim != 3 or tensor.device_mesh.ndim != 2:
+        return None
+    fsdp, ep = tensor.placements
+    outer, count = tensor.device_mesh.shape
+    if (
+        outer != 1
+        or count <= 1
+        or type(fsdp) is not _StridedShard
+        or fsdp.dim != 0
+        or fsdp.split_factor != count
+        or type(ep) is not Shard
+        or ep.dim != 0
+        or tensor.shape[0] % count
+    ):
+        return None
+    # The size-one outer split leaves the inner EP shard unchanged, even on a reordered mesh.
+    coord = tensor.device_mesh.get_coordinate()
+    if coord is None or tensor.to_local().shape != (tensor.shape[0] // count, *tensor.shape[1:]):
+        raise ValueError("Invalid local expert partition")
+    return ShardBlock(dim=0, count=count, index=coord[1])
 
 
 class ManifestCache:

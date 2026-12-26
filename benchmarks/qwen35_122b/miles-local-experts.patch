@@ -1,0 +1,20 @@
+--- a/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
++++ b/miles/backends/training_utils/weight_update/protocols/tpu_delta.py
+@@ -47,7 +47,7 @@
+     replicated_owner as _replicated_owner,
+     route_shard as _route_shard,  # noqa: F401 - legacy adapter import
+ )
+-from tpu_weight_sync.delta.manifest import ManifestCache, gather_manifest
++from tpu_weight_sync.delta.manifest import ManifestCache, gather_manifest, singleton_fsdp_expert_block
+
+ from miles.backends.fsdp_utils.dtensor import gather_full_param
+ from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
+@@ -1399,6 +1399,8 @@
+                 block, owns_data = cached
+             else:
+                 block = _fsdp_shard_block(tensor)
++                if block is None and _is_grouped_expert(name, global_shape):
++                    block = singleton_fsdp_expert_block(tensor)
+                 # TP-sharded non-expert receivers slice on dim=0; gather non-zero-dim shards only
+                 # for tensors that qualify for TP sharding under at least one engine's tp_size.
+                 if (
