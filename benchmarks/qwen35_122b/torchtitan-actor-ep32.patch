@@ -1,0 +1,12 @@
+diff --git a/torchtitan/components/optim/optim.py b/torchtitan/components/optim/optim.py
+--- a/torchtitan/components/optim/optim.py
++++ b/torchtitan/components/optim/optim.py
+@@ -188,5 +188,8 @@
+             step_is_finite,
+             "Loss or gradient norm is not finite. Stopping before the update.",
+         )
++        actor_probe.mark("clip_and_check")
+         self.optimizers.step()
+         return grad_norm
++
++import actor_probe
