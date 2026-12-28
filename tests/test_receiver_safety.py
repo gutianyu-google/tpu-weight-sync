@@ -90,7 +90,7 @@ def test_mode_two_installs_every_dirty_tensor(monkeypatch, dirty, chunked):
         assert rx.committed_version == 2
 
 
-@pytest.mark.parametrize("mismatch", ["batch", "layout"])
+@pytest.mark.parametrize("mismatch", ["batch", "layout", "packed"])
 def test_gather_disagreement_precedes_device_work(monkeypatch, mismatch):
     def agree(group, *, action, state, local_error, **kwargs):
         if local_error is not None:
@@ -100,6 +100,8 @@ def test_gather_disagreement_precedes_device_work(monkeypatch, mismatch):
         peer = list(state)
         if mismatch == "batch":
             peer[4] = not state[4]
+        elif mismatch == "packed":
+            peer[6] = not state[6]
         else:
             peer[5] = b"other gathered shapes"
         return [state, tuple(peer)]
@@ -157,3 +159,25 @@ def test_target_fence_survives_invalidation(registered):
             replacement = uuid.uuid4().hex
             _stage(rx, replacement, "abc")
             assert len(rx.install(stream_id=replacement, target_version=1)) == 3
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_packed_install_returns_only_the_dirty_views(monkeypatch, chunked):
+    monkeypatch.setenv("TPU_DELTA_PACKED_NONEXPERT", "1")
+    monkeypatch.setenv("TPU_DELTA_PROF", "1")
+    stream = uuid.uuid4().hex
+    with _receiver(stream) as rx:
+        assert len({tensor.untyped_storage().data_ptr() for tensor in rx._mirror.values()}) == 1
+        for version, keys in enumerate(("abc", "ac", ""), 1):
+            _stage(rx, stream, keys, version=version)
+            loaded = []
+            loaded.extend(
+                rx.install(
+                    stream_id=stream,
+                    target_version=version,
+                    load_chunk=loaded.extend if chunked else None,
+                )
+            )
+            assert sorted(name for name, _ in loaded) == list(keys)
+            assert all(torch.all(value.view(torch.uint8) == version) for _, value in loaded)
+            assert torch.all(rx._mirror["b"].view(torch.uint8) == 1)

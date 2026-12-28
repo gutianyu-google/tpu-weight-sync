@@ -23,12 +23,12 @@ def agree(group, *, tp_size, local_error, state, **kwargs):
     return [value for value, _ in peers]
 
 
-def worker(rank, rendezvous):
+def worker(rank, rendezvous, flag):
     dist.init_process_group(
         "gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=30)
     )
     try:
-        os.environ["TPU_DELTA_BATCH_AG"] = str(rank)
+        os.environ[flag] = str(rank)
         key = v1.WireKey(bytes(range(16)), v1.FULL_BASE, 1)
         stream = key.stream_id.hex()
         rx = Receiver(
@@ -68,5 +68,6 @@ def worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_divergent_batch_all_gather_stops_both_ranks(tmp_path):
-    torch.multiprocessing.spawn(worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("flag", ["TPU_DELTA_BATCH_AG", "TPU_DELTA_PACKED_NONEXPERT"])
+def test_divergent_gather_settings_stop_both_ranks(tmp_path, flag):
+    torch.multiprocessing.spawn(worker, args=((tmp_path / "rendezvous").as_uri(), flag), nprocs=2)

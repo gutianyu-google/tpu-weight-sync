@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tpu-weight-sync"
-version = "0.2.0a2"
+version = "0.2.0a3"
 description = "Lossless TBD1 weight updates for TPU training and inference"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "zstandard>=0.21"]

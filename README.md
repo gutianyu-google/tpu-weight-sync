@@ -1,7 +1,7 @@
 # tpu-weight-sync
 
 Experimental BF16 weight transfer between TPU trainers and inference engines.
-Version 0.2.0a2 includes the [design review](docs/review.html) fixes. Install the same candidate and adapters on every worker. Old receivers lack the required stream-bound install capability.
+Version 0.2.0a3 adds packed receiver support to the [reviewed session API](docs/review.html). Install the same candidate and adapters on every worker. Old receivers lack the required stream-bound install capability.
 
 ## Transfer contract
 
@@ -21,6 +21,25 @@ python -m pytest -q tests
 ```
 
 The [CPU example](tests/test_sessions.py) exercises full replication, changed weights and a no-change update. Hardware and framework checks in [tests/integration](tests/integration) require their respective runtimes and explicit invocation. Use the transport only on a trusted, isolated cluster network.
+
+## Framework compatibility
+
+Use the Miles and SGLang TPU adapters that pin `tpu-weight-sync[sessions]==0.2.0a3`.
+With both frameworks’ test dependencies installed, set `MILES` and `SGL` to the
+respective checkout roots. From this checkout run
+
+```sh
+PYTHONPATH="$MILES:$SGL:$SGL/python:${PYTHONPATH:-}" python -m pytest -q tests/integration/frameworks.py
+```
+
+This CPU test uses the Miles protocol factory, client request bodies, TCP transport
+and SGLang scheduler. It replaces HTTP dispatch and TPU model loading with an in-process
+bridge and a BF16 CPU parameter. It checks full, sparse and unchanged updates,
+rejected loads and full recovery on a replacement engine in blocking and background modes.
+
+Set `TPU_DELTA_PACKED_NONEXPERT=1` on every receiver rank to group non-expert tensors by dtype.
+`TPU_DELTA_PACKED_RAW_H2D=1` requests raw device copies on supported TPU runtimes with packing enabled.
+Both options default off. TP ranks must agree on the packed gather path before device collectives.
 
 ## Integration snapshots
 
