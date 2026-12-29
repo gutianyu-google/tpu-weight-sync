@@ -508,8 +508,9 @@ def install(
         receiver.abort_receive(target_version=target_version)
         receiver.invalidate()
 
-    if context.register_invalidator is not None:
-        context.register_invalidator(invalidate)
+    register_invalidator = getattr(context, "register_invalidator", None)
+    if register_invalidator is not None:
+        register_invalidator(invalidate)
 
     raw_chunk_bytes = payload.get("h2d_chunk_bytes")
     final_weights = receiver.install(
