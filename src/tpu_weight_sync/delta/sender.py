@@ -296,12 +296,17 @@ def _is_tp_sharded_non_expert(
     dtype_nbytes: int,
     tp_size: int,
 ) -> bool:
+    return not _is_grouped_expert(name, global_shape) and _can_split_tp(
+        global_shape, math.prod(global_shape) * dtype_nbytes, tp_size
+    )
+
+
+def _can_split_tp(global_shape: list[int], nbytes: int, tp_size: int) -> bool:
     return (
-        not _is_grouped_expert(name, global_shape)
-        and tp_size > 1
+        tp_size > 1
         and len(global_shape) >= 1
         and global_shape[0] % tp_size == 0
-        and math.prod(global_shape) * dtype_nbytes >= _MIN_TP_SHARD_BYTES
+        and nbytes >= _MIN_TP_SHARD_BYTES
     )
 
 
@@ -324,33 +329,11 @@ def _full_shape(tensor: torch.Tensor, block: ShardBlock | None) -> list[int]:
     return shape
 
 
-def _route_dim0_target(
-    *,
-    name: str,
-    local_tensor: torch.Tensor,
-    block: ShardBlock | None,
-    global_shape: list[int],
-    ep: dict[str, Any],
-    size_key: str,
-    rank_key: str,
-    label: str,
-) -> tuple[str, tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
-    if block is not None and block.dim != 0:
-        raise ValueError(
-            f"[tpu-delta] {label} {name!r} is sharded on dim={block.dim}, "
-            f"but {size_key} rollout receivers require dim=0 sharding"
-        )
-    group_size = int(ep[size_key])
-    group_rank = int(ep[rank_key])
-    if global_shape[0] % group_size != 0:
-        raise ValueError(
-            f"[tpu-delta] {label} {name!r} dim 0 = {global_shape[0]} not divisible by {size_key} = {group_size}"
-        )
-    src_len = int(local_tensor.shape[0])
-    src_lo = 0 if block is None else block.index * src_len
+def _dim0_slices(
+    *, src_lo: int, src_len: int, dst_lo: int, dst_len: int
+) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None:
+    """Return local slices for overlapping rows. A missing slice means the entire side."""
     src_hi = src_lo + src_len
-    dst_len = global_shape[0] // group_size
-    dst_lo = group_rank * dst_len
     dst_hi = dst_lo + dst_len
     ov_lo = max(src_lo, dst_lo)
     ov_hi = min(src_hi, dst_hi)
@@ -359,7 +342,7 @@ def _route_dim0_target(
     ov_len = ov_hi - ov_lo
     src_slice = None if (ov_lo == src_lo and ov_len == src_len) else (0, ov_lo - src_lo, ov_len)
     dst_slice = None if (ov_lo == dst_lo and ov_len == dst_len) else (0, ov_lo - dst_lo, ov_len)
-    return (ep["data_addr"], src_slice, dst_slice)
+    return src_slice, dst_slice
 
 
 def _route_shard(
@@ -380,44 +363,44 @@ def _route_shard(
     ):
         return []
     grouped = _is_grouped_expert(name, global_shape)
-    replicated_dst = (
-        None
-        if block is None
-        else (block.dim, block.index * int(local_tensor.shape[block.dim]), int(local_tensor.shape[block.dim]))
-    )
-    dtype_nbytes = local_tensor.element_size()
+    if block is None:
+        src_lo = 0
+        src_len = global_shape[0] if global_shape else 0
+        replicated_dst = None
+    else:
+        src_len = local_tensor.size(block.dim)
+        src_lo = block.index * src_len
+        replicated_dst = (block.dim, src_lo, src_len)
+
+    nbytes = math.prod(global_shape) * local_tensor.element_size()
+    if grouped:
+        size_key, rank_key, label = "ep_size", "ep_rank", "grouped expert tensor"
+    else:
+        size_key, rank_key, label = "tp_size", "tp_rank", "TP-sharded non-expert tensor"
+
     routes = []
     for ep in endpoints:
-        if grouped and int(ep["ep_size"]) > 1:
-            target = _route_dim0_target(
-                name=name,
-                local_tensor=local_tensor,
-                block=block,
-                global_shape=global_shape,
-                ep=ep,
-                size_key="ep_size",
-                rank_key="ep_rank",
-                label="grouped expert tensor",
-            )
-            if target is not None:
-                routes.append(target)
-        elif ep["tp_shard_non_expert"] and _is_tp_sharded_non_expert(
-            name, global_shape, dtype_nbytes, int(ep["tp_size"])
-        ):
-            target = _route_dim0_target(
-                name=name,
-                local_tensor=local_tensor,
-                block=block,
-                global_shape=global_shape,
-                ep=ep,
-                size_key="tp_size",
-                rank_key="tp_rank",
-                label="TP-sharded non-expert tensor",
-            )
-            if target is not None:
-                routes.append(target)
-        else:
+        group_size = int(ep[size_key]) if grouped or ep["tp_shard_non_expert"] else 1
+        sharded = group_size > 1 if grouped else _can_split_tp(global_shape, nbytes, group_size)
+        if not sharded:
             routes.append((ep["data_addr"], None, replicated_dst))
+            continue
+
+        if block is not None and block.dim != 0:
+            raise ValueError(
+                f"[tpu-delta] {label} {name!r} is sharded on dim={block.dim}, "
+                f"but {size_key} rollout receivers require dim=0 sharding"
+            )
+        if global_shape[0] % group_size:
+            raise ValueError(
+                f"[tpu-delta] {label} {name!r} dim 0 = {global_shape[0]} not divisible by {size_key} = {group_size}"
+            )
+        dst_len = global_shape[0] // group_size
+        slices = _dim0_slices(
+            src_lo=src_lo, src_len=src_len, dst_lo=int(ep[rank_key]) * dst_len, dst_len=dst_len
+        )
+        if slices is not None:
+            routes.append((ep["data_addr"], *slices))
     return routes
 
 

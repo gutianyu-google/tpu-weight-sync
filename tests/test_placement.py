@@ -12,6 +12,7 @@ torch = pytest.importorskip("torch")
 
 from tpu_weight_sync.delta import Sender, ShardBlock  # noqa: E402
 from tpu_weight_sync.delta import _compat as wire  # noqa: E402
+from tpu_weight_sync.delta.adapters import route_shard  # noqa: E402
 from tpu_weight_sync.delta.manifest import ManifestCache, _validate, gather_manifest  # noqa: E402
 
 
@@ -125,6 +126,25 @@ def test_single_rank_cache_respects_group_and_order(monkeypatch):
         gather_manifest(local[::-1], group=object(), cache=cache)
         assert exchange.call_count == 3
         vote.assert_not_called()
+
+
+@pytest.mark.parametrize("name,axis", [("mlp.experts.down_proj_bias", "ep"), ("embed_tokens.weight", "tp")])
+def test_middle_shard_overlaps_two_receivers(name, axis):
+    endpoints = [lanes[0] for lanes in _plan(1, cells="ab")["endpoints"].values()]
+    for rank, endpoint in enumerate(endpoints):
+        endpoint[f"{axis}_size"] = 2
+        endpoint[f"{axis}_rank"] = rank
+
+    # Trainer rows [4, 8) straddle the receiver boundary at row 6.
+    assert route_shard(
+        name=name,
+        local_tensor=torch.empty(4, 65536, dtype=torch.bfloat16),
+        block=ShardBlock(0, 3, 1),
+        global_shape=[12, 65536],
+        rank=1,
+        world_size=3,
+        endpoints=endpoints,
+    ) == [("a", (0, 0, 2), (0, 4, 2)), ("b", (0, 2, 2), (0, 0, 2))]
 
 
 def test_meta_indices_and_owners():
