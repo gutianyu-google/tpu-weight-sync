@@ -16,12 +16,18 @@ Here are three requests you can use independently.
 2. Review the design before coding and when reviewing a PR. Identify the affected caller and the required behavior. Use a reproducer, measurement or concrete requirement to establish the problem. If the current code already satisfies it, explain why and leave it alone.
 3. Work from the invariant. Could deleting a special case, reusing an existing path or fixing the owner solve the problem? Prefer the simplest solution that handles the real cases. Explain any extra complexity in the PR.
 4. Keep the diff limited to that behavior. Leave unrelated cleanup and formatting out. When coordinating agents, assign one writer per file and one owner for combined validation. Reviewers work read-only.
-5. Read the final diff against the request. Remove changes that do not contribute to the fix or its verification. Report the checks, results and unverified paths. Separate confirmed failures from assumptions.
+5. Review design → functionality → complexity and overengineering → tests → naming → comments → style → documentation. Check every changed line against the request and remove unrelated changes. Separate confirmed failures from assumptions.
 
 ## Check the result
 
 Use [local checks](README.md#local-checks) for a fresh checkout. In a configured source tree run
 `PYTHONPATH=src python -m pytest -q tests`. Report failures, skips and untested hardware paths.
 The standalone programs under `tests/integration/` require their own environment and invocation.
+
+For data-path changes, alternate baseline and candidate on the same machine and workload.
+Run each several times with both default and tuned settings. Report commands, results and run-to-run variation.
+Use the repository benchmark or provide a small reproducible benchmark for uncovered paths.
+State what went unmeasured and claim only measured gains.
+
 Keep cluster identities, credentials, private paths, weights and raw worker logs out of the repository.
 These instructions grant no permission to publish, allocate resources or change other people's jobs.
