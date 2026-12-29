@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks for shared contracts, ici packing, raiden specs, and plugin metadata."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+import torch
+
+from tpu_weight_sync.contracts import ShardBlock, SyncReceipt, WeightManifest
+from tpu_weight_sync.delta import sender as delta_sender
+from tpu_weight_sync.ici import shared_slice
+from tpu_weight_sync.raiden.receiver import build_receive_spec, unroll_grouped_expert
+
+
+def test_contracts_and_codec_import_without_torch() -> None:
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {repo_src!r}); "
+        "from tpu_weight_sync import contracts; "
+        "from tpu_weight_sync.delta import codec; "
+        "assert 'torch' not in sys.modules; "
+        "assert 'miles' not in sys.modules; "
+        "assert 'sglang' not in sys.modules"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_shard_block_has_single_owner() -> None:
+    assert delta_sender.ShardBlock is ShardBlock
+
+
+def test_weight_manifest_and_sync_receipt_validation() -> None:
+    manifest = WeightManifest(shapes={"w": (4, 8)}, dtypes={"w": "bfloat16"})
+    assert manifest.shapes["w"] == (4, 8)
+    with pytest.raises(ValueError, match="nonempty"):
+        WeightManifest(shapes={"w": (4, 8)}, dtypes={})
+    with pytest.raises(ValueError, match="same weights"):
+        WeightManifest(shapes={"w": (4, 8)}, dtypes={"w": "bfloat16"}, placement={"other": ()})
+    receipt = SyncReceipt(
+        protocol="tpu-delta",
+        attempt_id="a1",
+        weight_version=3,
+        snapshot_hashes={"c0": "h0"},
+        stream_id="s1",
+    )
+    assert receipt.weight_version == 3
+
+
+def test_ici_pack_roundtrip_and_alignment() -> None:
+    t0 = torch.tensor([[1.0, -2.0, 3.5]], dtype=torch.bfloat16)
+    t1 = torch.tensor([0.25, -0.5, 4.0, 8.0], dtype=torch.float32)
+    regions = shared_slice.packed_regions([t0.numel(), t1.numel()], [t0.dtype, t1.dtype])
+    assert regions == [(0, 4096), (4096, 4096)]
+    packed = shared_slice.pack([t0, t1])
+    assert packed.dtype == torch.int16
+    assert packed.numel() == 8192 // 2
+    got0 = packed[0 : t0.numel()].view(t0.dtype).view(t0.shape)
+    got1 = packed[4096 // 2 : 4096 // 2 + t1.numel() * 2].view(t1.dtype).view(t1.shape)
+    assert torch.equal(got0.view(torch.int16), t0.view(torch.int16))
+    assert torch.equal(got1.view(torch.int32), t1.view(torch.int32))
+    with pytest.raises(ValueError, match="16-bit"):
+        shared_slice.pack([torch.ones(4, dtype=torch.uint8)])
+    bucket = shared_slice.SharedSliceBucket([("w", t0)])
+    assert bucket.incremental is True
+
+
+def test_ici_spec_and_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(shared_slice.ENGINE_ENV_VAR, "8,16,10.0.0.1:29500")
+    parsed = shared_slice.spec(shared_slice.ENGINE_ENV_VAR)
+    assert parsed == shared_slice.SharedSlice(8, 16, "10.0.0.1", 29500)
+    assert shared_slice.bucket_names_key(1, 9, 3) == "bucket_names:1:9:3"
+    assert shared_slice.source_rank_key(9) == "source_rank:9"
+
+
+def test_raiden_build_receive_spec_and_unroll() -> None:
+    dense = build_receive_spec(
+        "model.layers.0.mlp.up_proj.weight", [1024, 1024], "bfloat16", ep_size=4, ep_rank=2, tp_size=4, tp_rank=3
+    )
+    assert dense.gather_on_tp is True
+    assert dense.local_shape == [256, 1024]
+    assert dense.global_shard_indices == [3]
+
+    small = build_receive_spec(
+        "model.layers.0.input_layernorm.weight", [1024], "float32", ep_size=4, ep_rank=2, tp_size=4, tp_rank=3
+    )
+    assert small.gather_on_tp is False
+    assert small.local_shape == [1024]
+
+    grouped = build_receive_spec(
+        "model.layers.0.mlp.experts.gate_up_proj",
+        [8, 4, 2],
+        "bfloat16",
+        ep_size=4,
+        ep_rank=2,
+        tp_size=4,
+        tp_rank=2,
+    )
+    assert grouped.first_expert == 4
+    assert grouped.local_shape == [2, 4, 2]
+    local_e = torch.arange(16, dtype=torch.bfloat16).view(2, 4, 2)
+    unrolled = unroll_grouped_expert("model.layers.0.mlp.experts.gate_up_proj", local_e, first_expert=4)
+    assert [name for name, _ in unrolled] == [
+        "model.layers.0.mlp.experts.4.gate_proj.weight",
+        "model.layers.0.mlp.experts.4.up_proj.weight",
+        "model.layers.0.mlp.experts.5.gate_proj.weight",
+        "model.layers.0.mlp.experts.5.up_proj.weight",
+    ]
+    assert torch.equal(unrolled[0][1], local_e[0, :2])
+    assert torch.equal(unrolled[1][1], local_e[0, 2:])
+    assert torch.equal(unrolled[2][1], local_e[1, :2])
+    assert torch.equal(unrolled[3][1], local_e[1, 2:])
+
+    grouped_keep = build_receive_spec(
+        "model.layers.0.mlp.experts.gate_up_proj",
+        [8, 4, 2],
+        "bfloat16",
+        ep_size=4,
+        ep_rank=2,
+        unroll_grouped_experts=False,
+    )
+    assert grouped_keep.first_expert is None
+
+
+def test_pyproject_declares_sglang_entry_points() -> None:
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text())
+    eps = data["project"]["entry-points"]
+    assert eps["sglang_tpu.weight_update_handlers"]["tpu_weight_sync"] == (
+        "tpu_weight_sync.integrations.sglang:get_handlers"
+    )
+    assert eps["sglang_tpu.weight_update_receivers"]["tpu_shared_slice"] == (
+        "tpu_weight_sync.integrations.sglang:create_shared_slice_receiver"
+    )
+    assert eps["sglang_tpu.shared_slice_bootstrap"]["tpu_shared_slice"] == (
+        "tpu_weight_sync.integrations.sglang:get_shared_slice_bootstrap"
+    )

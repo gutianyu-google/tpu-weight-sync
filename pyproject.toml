@@ -4,14 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tpu-weight-sync"
-version = "0.2.0a2"
-description = "Lossless TBD1 weight updates for TPU training and inference"
+version = "0.3.0a1"
+description = "TPU weight synchronization backends (TBD1 delta, Raiden tpu-sync, shared-slice ICI)"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "zstandard>=0.21"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
 sessions = ["torch>=2.11"]
+raiden = ["torch>=2.11"]
+ici = ["torch>=2.11"]
+miles = ["torch>=2.11"]
+sglang = ["torch>=2.11"]
+
+[project.entry-points."sglang_tpu.weight_update_handlers"]
+tpu_weight_sync = "tpu_weight_sync.integrations.sglang:get_handlers"
+
+[project.entry-points."sglang_tpu.weight_update_receivers"]
+tpu_shared_slice = "tpu_weight_sync.integrations.sglang:create_shared_slice_receiver"
+
+[project.entry-points."sglang_tpu.shared_slice_bootstrap"]
+tpu_shared_slice = "tpu_weight_sync.integrations.sglang:get_shared_slice_bootstrap"
 
 [tool.ruff]
 line-length = 110
