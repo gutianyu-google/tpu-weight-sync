@@ -64,6 +64,7 @@ from tpu_weight_sync.delta.sender import (
     _SliceKey,
 )
 from tpu_weight_sync.integrations.miles._common import call_plugin_engines
+from tpu_weight_sync.integrations.miles.engine_info import check_engine_dtypes
 from tpu_weight_sync.raiden.manifest import LocalWeight, fsdp_shard_block, has_oversized_base
 
 logger = logging.getLogger(__name__)
@@ -622,7 +623,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         with agree_on_failure_context(context="[tpu-delta] check engine dtype"):
             self._quantized_cells = set()
             if dist.get_rank() == 0:
-                self._quantized_cells = _check_engine_dtypes(
+                self._quantized_cells = check_engine_dtypes(
                     self.cell_updaters_of_cell_id, require_fp8=self.args.backend.titan_fp8_recipe is not None
                 )
 
@@ -1982,43 +1983,3 @@ def _format_prof_summary(p: dict[str, float]) -> str:
         f"ad={p['adler_s']:.3f}s "
         f"u/f/d={int(p['n_unchanged'])}/{int(p['n_full_raw'])}/{int(p['n_delta'])}"
     )
-
-
-def _check_engine_dtypes(cell_updaters_of_cell_id: dict, *, require_fp8: bool) -> set[str]:
-    """Return the cells that serve FP8 weights.
-
-    tpu-delta ships BF16. A BF16 engine takes the delta in place. An FP8 engine takes it only through a receiver
-    that reloads layer by layer from its BF16 host mirror, which the coordinator verifies when the receiver
-    registers its ``reload_mode``. An FP8 trainer (``--titan-fp8-recipe``) trains the W8A8 forward the FP8
-    engine serves, so it requires FP8 engines; a BF16 trainer against FP8 engines samples from a quantized
-    policy it does not compute, which is allowed but logged.
-    """
-    quantized: set[str] = set()
-    for cell_id, updater in cell_updaters_of_cell_id.items():
-        server_info = updater.submit_client_call("get_server_info").result()
-        if server_info is None:
-            raise RuntimeError(f"tpu-delta could not read get_server_info() from cell {cell_id}")
-        quantization = server_info.get("quantization")
-        if require_fp8 and quantization != "fp8":
-            raise ValueError(
-                f"--titan-fp8-recipe trains with W8A8 FP8 linears, but cell {cell_id} serves --quantization "
-                f"{quantization}; launch it with --quantization fp8 --tpu-fp8-runtime channelwise"
-            )
-        if quantization == "fp8":
-            quantized.add(cell_id)
-        elif quantization is not None:
-            raise ValueError(
-                f"tpu-delta requires BF16 or FP8 rollout engines, but cell {cell_id} serves "
-                f"--quantization {quantization!r}"
-            )
-        dtype = server_info.get("dtype")
-        if dtype not in (None, "auto", "bfloat16", "bf16", "torch.bfloat16"):
-            raise ValueError(
-                f"tpu-delta requires a BF16 rollout model, but cell {cell_id} serves --dtype {dtype!r}"
-            )
-    if quantized and not require_fp8:
-        logger.warning(
-            "[tpu-delta] cells %s serve FP8 weights re-quantized from the BF16 delta; the trainer computes BF16",
-            sorted(quantized),
-        )
-    return quantized

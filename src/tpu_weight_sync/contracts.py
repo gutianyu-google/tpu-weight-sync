@@ -13,6 +13,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 if TYPE_CHECKING:
     import torch
 
+# How a receiver installs the BF16 bytes it mirrors. A BF16 engine takes the delta in place
+# ("direct"). A quantized engine cannot: its receiver restores one unit (layer) at a time from
+# the BF16 mirror and re-quantizes it ("layered"). The receiver registers its mode and the
+# coordinator refuses a direct receiver on a quantized cell.
+RELOAD_MODE_DIRECT = "direct"
+RELOAD_MODE_LAYERED = "layered"
+RELOAD_MODES = frozenset({RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED})
+
 
 class ShardBlock(NamedTuple):
     """Single-axis even shard owned by one rank: slice ``index`` of ``count`` along ``dim``."""
@@ -82,6 +90,9 @@ class EngineWeightSink(Protocol):
 
 
 __all__ = [
+    "RELOAD_MODES",
+    "RELOAD_MODE_DIRECT",
+    "RELOAD_MODE_LAYERED",
     "EngineWeightSink",
     "ShardBlock",
     "SyncReceipt",

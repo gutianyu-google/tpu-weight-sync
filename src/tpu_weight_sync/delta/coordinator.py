@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from tpu_weight_sync.contracts import RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED, RELOAD_MODES
 from tpu_weight_sync.delta._compat import FULL_BASE_VERSION
 
 logger = logging.getLogger(__name__)
@@ -30,14 +31,6 @@ _MAX_REG_BODY_BYTES = 1 << 20
 _EXPERT_LAYOUT_ROW_MAJOR = "row_major"
 _EXPERT_LAYOUT_TILED = "tiled_8x128_2x1"
 _VALID_EXPERT_LAYOUTS = (_EXPERT_LAYOUT_ROW_MAJOR, _EXPERT_LAYOUT_TILED)
-
-# How a receiver installs the BF16 bytes it mirrors. A BF16 engine takes the delta in place ("direct"). A
-# quantized engine cannot: its receiver restores one layer at a time from the BF16 mirror and re-quantizes it
-# ("layered"). The receiver registers its mode; the trainer learns it from the registration, not from its own
-# settings.
-RELOAD_MODE_DIRECT = "direct"
-RELOAD_MODE_LAYERED = "layered"
-_VALID_RELOAD_MODES = frozenset({RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED})
 
 
 def _env_opt_positive_int(name: str) -> int | None:
@@ -258,9 +251,9 @@ class _RegistrationServer:
                 f"got {expert_layout!r}"
             )
         reload_mode = body.get("reload_mode", RELOAD_MODE_DIRECT)
-        if not isinstance(reload_mode, str) or reload_mode not in _VALID_RELOAD_MODES:
+        if not isinstance(reload_mode, str) or reload_mode not in RELOAD_MODES:
             raise ValueError(
-                f"[tpu-delta] registration field 'reload_mode' must be one of {sorted(_VALID_RELOAD_MODES)}, "
+                f"[tpu-delta] registration field 'reload_mode' must be one of {sorted(RELOAD_MODES)}, "
                 f"got {reload_mode!r}"
             )
         if tp_rank >= tp_size:
@@ -448,8 +441,16 @@ def _validate_reload_modes(
 ) -> None:
     """Refuse a receiver that would write BF16 bytes into quantized parameters.
 
-    Every lane of a quantized cell must have registered ``reload_mode="layered"``. A BF16 cell may use either mode.
+    The lanes of one cell install the same model, so they must have registered one ``reload_mode``. Every lane
+    of a quantized cell must have registered ``reload_mode="layered"``. A BF16 cell may use either mode.
     """
+    mixed = {
+        cell: sorted({ep["reload_mode"] for ep in eps})
+        for cell, eps in endpoints.items()
+        if len({ep["reload_mode"] for ep in eps}) > 1
+    }
+    if mixed:
+        raise ValueError(f"[tpu-delta] the TP lanes of a cell must register one reload_mode, got {mixed}")
     direct = sorted(
         cell
         for cell in quantized_cells
