@@ -37,7 +37,7 @@ assert eps['sglang_tpu.shared_slice_bootstrap'] == ['tpu_shared_slice'], eps
 "
 
 echo "== pytest tests =="
-pytest -q tests
+python3 -m pytest -q tests
 
 echo "== cpu cross_slice loopback =="
 python3 tests/integration/cross_slice.py receiver --cpu --bind 127.0.0.1 --peer 127.0.0.1 --port 29200 --width 256 &

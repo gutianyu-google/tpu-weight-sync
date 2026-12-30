@@ -44,7 +44,7 @@ jobs:
           "
 
       - name: Run unit tests (native C codec)
-        run: pytest -q tests
+        run: python -m pytest -q tests
 
       - name: Run CPU cross-slice loopback smoke
         run: |
