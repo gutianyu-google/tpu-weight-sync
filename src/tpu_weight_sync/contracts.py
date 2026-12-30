@@ -6,6 +6,7 @@ Importing this module requires no PyTorch, Miles, SGLang, or TPU runtime.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -20,6 +21,20 @@ if TYPE_CHECKING:
 RELOAD_MODE_DIRECT = "direct"
 RELOAD_MODE_LAYERED = "layered"
 RELOAD_MODES = frozenset({RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED})
+
+NON_LAYER_UNIT = -1
+# A tensor name or module path belongs to the layer its first "layers.<i>" names.
+_UNIT_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def unit_of(name: str) -> int:
+    """Layer index a weight name or module path belongs to; ``NON_LAYER_UNIT`` when it names none.
+
+    The receiver chunks and reloads weights by this unit and an engine restores and
+    re-quantizes its modules by it, so both sides must bucket the same way.
+    """
+    match = _UNIT_RE.search(name)
+    return int(match.group(1)) if match is not None else NON_LAYER_UNIT
 
 
 class ShardBlock(NamedTuple):
@@ -61,6 +76,22 @@ class SyncReceipt:
     stream_id: str | None = None
 
 
+class UnitInstaller(Protocol):
+    """Engine-side reload of one unit (layer) at a time, driven by the delta receiver.
+
+    ``begin_unit`` makes the unit's parameters loadable (for a quantized engine: gives
+    them their checkpoint shapes back) and ``end_unit`` finalizes them after every tensor
+    of the unit was loaded (re-quantizes). ``stale_units`` are units an earlier session
+    left begun and unfinished; the receiver reloads them with the dirty ones.
+    """
+
+    stale_units: tuple[int, ...]
+
+    def begin_unit(self, unit: int) -> None: ...
+
+    def end_unit(self, unit: int) -> None: ...
+
+
 class EngineWeightSink(Protocol):
     """Minimal serving-engine contract exposed to tpu-weight-sync receiver handlers."""
 
@@ -90,11 +121,14 @@ class EngineWeightSink(Protocol):
 
 
 __all__ = [
+    "NON_LAYER_UNIT",
     "RELOAD_MODES",
     "RELOAD_MODE_DIRECT",
     "RELOAD_MODE_LAYERED",
     "EngineWeightSink",
     "ShardBlock",
     "SyncReceipt",
+    "UnitInstaller",
     "WeightManifest",
+    "unit_of",
 ]

@@ -16,7 +16,6 @@ import logging
 import math
 import os
 import queue
-import re
 import socket
 import socketserver
 import threading
@@ -30,6 +29,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from tpu_weight_sync.contracts import (
+    RELOAD_MODE_DIRECT,
+    RELOAD_MODE_LAYERED,
+    RELOAD_MODES,
+    UnitInstaller,
+    unit_of,
+)
 from tpu_weight_sync.delta._compat import (
     _MAX_META_BYTES,
     _MAX_U32,
@@ -63,7 +69,6 @@ logger = logging.getLogger(__name__)
 
 # Cap transient HBM during install() independent of model size (matches layer boundaries when possible).
 DEFAULT_H2D_CHUNK_BYTES = 4 << 30
-_LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _RELAY_CONNECT_TIMEOUT_S = 5.0
 
 
@@ -284,9 +289,7 @@ def _split_h2d_chunks(
         return []
     by_layer: dict[int, list[str]] = {}
     for name in dirty_names:
-        match = _LAYER_INDEX_RE.search(name)
-        layer_idx = int(match.group(1)) if match is not None else -1
-        by_layer.setdefault(layer_idx, []).append(name)
+        by_layer.setdefault(unit_of(name), []).append(name)
 
     chunks: list[list[str]] = []
     current: list[str] = []
@@ -462,6 +465,14 @@ def _dst_bf16_strided_args(dst: torch.Tensor) -> tuple[int, int, int, int] | Non
     return None
 
 
+class _AgreedFailure(Exception):
+    """A TP agreement already delivered ``error`` to every rank; no further agreement follows."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 class _ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -499,7 +510,10 @@ class Receiver:
         agree_across_tp: Callable[..., list[Any]] | None = None,
         unroll_grouped_expert: Callable[..., list[tuple[str, torch.Tensor]]] | None = None,
         register_endpoint: Callable[..., None] | None = None,
+        reload_mode: str = RELOAD_MODE_DIRECT,
     ) -> None:
+        if reload_mode not in RELOAD_MODES:
+            raise ValueError(f"reload_mode must be one of {sorted(RELOAD_MODES)}, got {reload_mode!r}")
         if not isinstance(tp_shard_non_expert, bool):
             raise ValueError(  # noqa: TRY004 - Preserve the protocol validation error type.
                 f"tp_shard_non_expert must be a bool, got {tp_shard_non_expert!r}"
@@ -534,6 +548,7 @@ class Receiver:
                 f"pretiled_experts must be a bool, got {pretiled_experts!r}"
             )
         self._pretiled_experts = pretiled_experts
+        self._reload_mode = reload_mode
         self._expert_layout = (
             EXPERT_LAYOUT_TILED if pretiled_experts else EXPERT_LAYOUT_ROW_MAJOR
         )
@@ -714,6 +729,7 @@ class Receiver:
                         "stream_install": True,
                         "expert_layout": self._expert_layout,
                         "checksum_algos": ["adler32", "crc32c"] if has_crc32c() else ["adler32"],
+                        "reload_mode": self._reload_mode,
                         "data_addr": self._data_addr,
                     },
                     timeout_s=min(30.0, self._transfer_timeout_s),
@@ -1313,6 +1329,11 @@ class Receiver:
     @property
     def committed_version(self) -> int | None:
         return self._committed_version
+
+    @property
+    def reload_mode(self) -> str:
+        """``"direct"`` or ``"layered"``, as registered with the coordinator."""
+        return self._reload_mode
 
     def _sync_device(self) -> None:
         if self._device.type != "cpu" and torch.accelerator.is_available():
@@ -2483,6 +2504,146 @@ class Receiver:
         ]
         return hashlib.sha256(json.dumps(layout).encode()).digest()
 
+    def _agree_or_fail(
+        self, *, local_error: BaseException | None, action: str, state: Any = None
+    ) -> list[Any]:
+        """Agree across TP inside a layered install; a failure here needs no further agreement."""
+        assert self._agree_across_tp is not None
+        try:
+            return self._agree_across_tp(
+                self._tp_cpu_group,
+                tp_size=self._tp_size,
+                tp_rank=self._tp_rank,
+                local_error=local_error,
+                action=action,
+                state=state,
+            )
+        except BaseException as exc:
+            raise _AgreedFailure(exc) from exc
+
+    def _install_units(
+        self,
+        *,
+        dirty_names: list[str],
+        unit_installer: UnitInstaller,
+        load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None],
+        h2d_chunk_bytes: int,
+        batch_ag: bool,
+        drop_mid_sync: bool,
+        prof_stats: dict[str, float] | None,
+    ) -> tuple[list[tuple[str, torch.Tensor]], int]:
+        """Reload every unit (layer) with a dirty tensor, one unit at a time.
+
+        A begun unit holds no weights, so every tensor of the unit is loaded from the
+        mirror, not only the dirty ones. TP ranks agree on the union of their dirty and
+        stale units and walk the same gather chunks in lockstep. The installer calls and
+        the rank-local chunks run between those collectives; a failure there is carried
+        to the next agreement, so no rank enters a collective its peers skip. The last
+        chunk of the last unit is returned unloaded and that unit stays begun: the caller
+        loads the chunk and the installer ends the unit when the session finishes.
+        """
+        local_units = sorted({unit_of(name) for name in dirty_names} | set(unit_installer.stale_units))
+        if self._coordinate_tp:
+            per_rank_units = self._agree_or_fail(
+                local_error=None, action="tpu_delta.install_units", state=local_units
+            )
+            units = sorted({unit for rank_units in per_rank_units for unit in rank_units})
+        else:
+            units = local_units
+        names_of_unit: dict[int, list[str]] = {}
+        for name in self._specs:
+            names_of_unit.setdefault(unit_of(name), []).append(name)
+
+        final_weights: list[tuple[str, torch.Tensor]] = []
+        chunk_count = 0
+        # The first failure on this rank; peers learn it at the next agreement.
+        pending: BaseException | None = None
+        for unit_index, unit in enumerate(units):
+            names = names_of_unit.get(unit, [])
+            gather_chunks = _split_h2d_chunks(
+                [n for n in names if self._specs[n].gather_on_tp], self._specs, h2d_chunk_bytes
+            )
+            local_chunks = _split_h2d_chunks(
+                [n for n in names if not self._specs[n].gather_on_tp], self._specs, h2d_chunk_bytes
+            )
+            chunk_count += len(gather_chunks) + len(local_chunks)
+            last_unit = unit_index == len(units) - 1
+            if pending is None:
+                try:
+                    unit_installer.begin_unit(unit)
+                except BaseException as exc:  # noqa: BLE001 — carried to the next agreement
+                    pending = exc
+            # Gather chunks first: they run in lockstep across TP.
+            for chunk_index, chunk_names in enumerate(gather_chunks):
+                is_final = last_unit and not local_chunks and chunk_index == len(gather_chunks) - 1
+                chunk_error = pending
+                try:
+                    if chunk_error is not None:
+                        # Stand in for the pre-collective agreement of _gather_chunk so the
+                        # peers fail with this rank instead of waiting in the all-gather.
+                        self._agree_across_tp(
+                            self._tp_cpu_group,
+                            tp_size=self._tp_size,
+                            tp_rank=self._tp_rank,
+                            local_error=chunk_error,
+                            action="tpu_delta.all_gather",
+                        )
+                    chunk_weights = self._gather_chunk(
+                        chunk_names,
+                        sync_end=not drop_mid_sync,
+                        batch_ag=batch_ag,
+                        prof_stats=prof_stats,
+                    )
+                    if is_final:
+                        final_weights = chunk_weights
+                    else:
+                        t_gl0 = time.perf_counter() if prof_stats is not None else 0.0
+                        load_chunk(chunk_weights)
+                        # Drain deferred loads so this chunk's HBM is freed before the next allocates.
+                        self._sync_device()
+                        if prof_stats is not None:
+                            prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
+                    del chunk_weights
+                except BaseException as exc:  # noqa: BLE001 — agree across TP before the next collective
+                    chunk_error = exc
+                if is_final:
+                    # The commit agreement follows.
+                    pending = chunk_error
+                else:
+                    self._agree_or_fail(local_error=chunk_error, action="tpu_delta.install_chunk")
+            for chunk_index, chunk_names in enumerate(local_chunks):
+                if pending is not None:
+                    break
+                is_final = last_unit and chunk_index == len(local_chunks) - 1
+                try:
+                    t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                    chunk_weights = self._h2d_chunk(
+                        chunk_names, sync_end=not drop_mid_sync, prof_stats=prof_stats
+                    )
+                    if is_final:
+                        final_weights = chunk_weights
+                        if prof_stats is not None:
+                            prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
+                    else:
+                        t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
+                        load_chunk(chunk_weights)
+                        self._sync_device()
+                        if prof_stats is not None:
+                            t_ll1 = time.perf_counter()
+                            prof_stats["local_h2d_s"] += t_ll0 - t_lh0
+                            prof_stats["local_load_s"] += t_ll1 - t_ll0
+                    del chunk_weights
+                except BaseException as exc:  # noqa: BLE001 — carried to the next agreement
+                    pending = exc
+            if pending is None and not last_unit:
+                try:
+                    unit_installer.end_unit(unit)
+                except BaseException as exc:  # noqa: BLE001 — carried to the next agreement
+                    pending = exc
+        if pending is not None:
+            raise pending
+        return final_weights, chunk_count
+
     @torch.no_grad()
     def install(
         self,
@@ -2493,11 +2654,17 @@ class Receiver:
         load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None] | None = None,
         h2d_chunk_bytes: int = DEFAULT_H2D_CHUNK_BYTES,
         emit_grouped_experts: bool = False,
+        unit_installer: UnitInstaller | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """Wait for `target_version`, load intermediate chunks, and return the final chunk.
 
         `committed_version` records the host-mirror version after H2D completes; callers that
         fail while loading the returned final chunk must retire the receiver or force a full sync.
+
+        With ``unit_installer`` the install reloads whole units (layers) through
+        ``_install_units``: every tensor of a unit with a dirty tensor is loaded from the
+        mirror between ``begin_unit`` and ``end_unit``. The workspace, pre-tiled and other
+        direct H2D paths are not used in that mode.
         """
         t0 = time.perf_counter()
         dirty_names: list[str] = []
@@ -2540,6 +2707,17 @@ class Receiver:
                 raise ValueError(
                     f"h2d_chunk_bytes must be a positive integer, got {h2d_chunk_bytes!r}"
                 )
+            if (unit_installer is not None) != (self._reload_mode == RELOAD_MODE_LAYERED):
+                # The coordinator admitted this receiver by its registered mode; install the same way.
+                raise ValueError(
+                    f"receiver registered reload_mode={self._reload_mode!r} but install got "
+                    f"unit_installer={unit_installer!r}"
+                )
+            if unit_installer is not None:
+                if load_chunk is None:
+                    raise ValueError("a layered install (unit_installer) requires load_chunk")
+                if self._pretiled_experts:
+                    raise ValueError("a layered install (unit_installer) does not use pre-tiled experts")
             if timeout_s is None:
                 deadline_s = self._transfer_timeout_s
             elif (
@@ -2687,6 +2865,7 @@ class Receiver:
                             self._gather_layout_digest(),
                             stream_id,
                             target_version,
+                            unit_installer is not None,
                         ),
                     )
                 except BaseException:
@@ -2704,7 +2883,7 @@ class Receiver:
                     )
                 if len({s[4:] for s in per_rank_state}) != 1:
                     raise ValueError(
-                        "TP ranks disagreed on batch all-gather, layout, stream or version"
+                        "TP ranks disagreed on batch all-gather, layout, stream, version or layered install"
                     )
                 agreed_gather_names = sorted({n for s in per_rank_state for n in s[0]})
                 any_local = any(s[3] for s in per_rank_state)
@@ -2735,6 +2914,19 @@ class Receiver:
                     "pt_n": 0.0,
                     "pt_bytes": 0.0,
                 }
+            if unit_installer is not None:
+                assert load_chunk is not None
+                final_weights, chunk_count = self._install_units(
+                    dirty_names=dirty_names,
+                    unit_installer=unit_installer,
+                    load_chunk=load_chunk,
+                    h2d_chunk_bytes=h2d_chunk_bytes,
+                    batch_ag=batch_ag,
+                    drop_mid_sync=drop_mid_sync,
+                    prof_stats=prof_stats,
+                )
+                h2d_ok = True
+                local_dirty_names = []
             local_dirty_set = set(local_dirty_names)
             dirty_pretiled_names = (
                 [n for n in local_dirty_names if n in self._pretiled_names]
@@ -2764,7 +2956,9 @@ class Receiver:
                 if n not in self._pretiled_names
                 and not ((use_ws_all or dirty_ws_chunks) and n in self._ws_name_set)
             ]
-            if load_chunk is None:
+            if unit_installer is not None:
+                pass
+            elif load_chunk is None:
                 gather_chunks = [agreed_gather_names] if agreed_gather_names else []
                 local_chunks = [rem_local_names] if rem_local_names else []
                 chunk_count = (
@@ -2949,6 +3143,10 @@ class Receiver:
                             dirty_pretiled_names, prof_stats=prof_stats
                         )
             h2d_ok = True
+        except _AgreedFailure as exc:
+            with self._cond:
+                self._committed_version = None
+            raise exc.error from exc.error.__cause__
         except BaseException as exc:
             if already_agreed_failure or not self._coordinate_tp:
                 raise
