@@ -406,6 +406,28 @@ def test_install_mode_must_match_the_registered_reload_mode():
         rx.shutdown()
 
 
+def test_raw_h2d_is_inert_for_a_layered_receiver(monkeypatch):
+    """A layered install reads the plain mirror, so TPU_DELTA_RAW_H2D=3 must arm no batch-transfer or
+    workspace path and allocate no raw mirror; the same receiver registered direct would read the value."""
+    monkeypatch.setenv("TPU_DELTA_RAW_H2D", "3")
+    stream = uuid.uuid4().hex
+    rx = _layered_receiver(stream)
+    try:
+        assert rx._raw_h2d_mode == 0
+        assert rx._batch_transfer is None
+        assert rx._ws_chunks == [] and rx._ws_chunk_bytes == 0
+        assert rx._mirror_raw == {}
+        # The device decision: a pinned (TPU) layered receiver still selects mode 0.
+        assert rx._select_raw_h2d_mode(use_pinned=True) == 0
+    finally:
+        rx.shutdown()
+    rx = _layered_receiver(stream, reload_mode="direct")
+    try:
+        assert rx._select_raw_h2d_mode(use_pinned=True) == 3
+    finally:
+        rx.shutdown()
+
+
 def test_layered_install_requires_load_chunk_and_fails_closed_on_a_restore_error():
     stream = uuid.uuid4().hex
     rx = _layered_receiver(stream)

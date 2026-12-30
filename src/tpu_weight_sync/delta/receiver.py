@@ -597,7 +597,7 @@ class Receiver:
         if not bind_host or any(ch.isspace() or ch in "[]" for ch in bind_host):
             raise ValueError(f"Invalid bind_ip={bind_ip!r}")
         self._bind_ip = bind_host
-        self._raw_h2d_mode = _parse_raw_h2d_mode() if use_pinned else 0
+        self._raw_h2d_mode = self._select_raw_h2d_mode(use_pinned)
         if self._pretiled_experts:
             if self._raw_h2d_mode in (1, 2):
                 raise ValueError(
@@ -1334,6 +1334,23 @@ class Receiver:
     def reload_mode(self) -> str:
         """``"direct"`` or ``"layered"``, as registered with the coordinator."""
         return self._reload_mode
+
+    def _select_raw_h2d_mode(self, use_pinned: bool) -> int:
+        """``TPU_DELTA_RAW_H2D`` for a direct receiver on a device; 0 for a layered one.
+
+        A layered install loads every tensor of a unit through the engine's loader from the
+        plain mirror, so the batch-transfer, WeightSynchronizer and workspace paths have no
+        work there; their buffers and self-tests are skipped rather than left armed.
+        """
+        if self._reload_mode == RELOAD_MODE_LAYERED:
+            requested = os.environ.get("TPU_DELTA_RAW_H2D", "").strip()
+            if requested not in ("", "0"):
+                logger.info(
+                    "[tpu-delta] TPU_DELTA_RAW_H2D=%s is inert for a layered receiver; the install reads the mirror",
+                    requested,
+                )
+            return 0
+        return _parse_raw_h2d_mode() if use_pinned else 0
 
     def _sync_device(self) -> None:
         if self._device.type != "cpu" and torch.accelerator.is_available():
@@ -2306,8 +2323,13 @@ class Receiver:
         sync_end: bool = True,
         batch_ag: bool = False,
         prof_stats: dict[str, float] | None = None,
+        agree: Callable[..., list[Any]] | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
-        """H2D local TP shards for `names`, verify allocation across TP, and ICI all-gather."""
+        """H2D local TP shards for `names`, verify allocation across TP, and ICI all-gather.
+
+        ``agree`` replaces ``agree_across_tp`` for the pre-collective agreement; the layered
+        install passes one whose failure needs no further agreement.
+        """
         # Peak HBM during _gather_chunk is B * (1 + 1 / tp_size) because full output and local input coexist.
         t_g0 = time.perf_counter() if prof_stats is not None else 0.0
         gathered_outputs: dict[str, torch.Tensor] = {}
@@ -2420,7 +2442,7 @@ class Receiver:
             prof_stats["n_fb_h2d"] += len(fb_names)
         t_h2d_done = time.perf_counter() if prof_stats is not None else 0.0
         try:
-            self._agree_across_tp(
+            (self._agree_across_tp if agree is None else agree)(
                 self._tp_cpu_group,
                 tp_size=self._tp_size,
                 tp_rank=self._tp_rank,
@@ -2558,6 +2580,10 @@ class Receiver:
         chunk_count = 0
         # The first failure on this rank; peers learn it at the next agreement.
         pending: BaseException | None = None
+
+        def agree_before_gather(_group: Any, *, local_error: BaseException | None, action: str, **_: Any):
+            return self._agree_or_fail(local_error=local_error, action=action)
+
         for unit_index, unit in enumerate(units):
             names = names_of_unit.get(unit, [])
             gather_chunks = _split_h2d_chunks(
@@ -2576,23 +2602,20 @@ class Receiver:
             # Gather chunks first: they run in lockstep across TP.
             for chunk_index, chunk_names in enumerate(gather_chunks):
                 is_final = last_unit and not local_chunks and chunk_index == len(gather_chunks) - 1
-                chunk_error = pending
+                if pending is not None:
+                    # Stand in for the pre-collective agreement of _gather_chunk so the peers
+                    # fail with this rank instead of waiting in the all-gather. The agreement
+                    # delivered the error to every rank, so none follows.
+                    self._agree_or_fail(local_error=pending, action="tpu_delta.all_gather")
+                    raise _AgreedFailure(pending)
+                chunk_error: BaseException | None = None
                 try:
-                    if chunk_error is not None:
-                        # Stand in for the pre-collective agreement of _gather_chunk so the
-                        # peers fail with this rank instead of waiting in the all-gather.
-                        self._agree_across_tp(
-                            self._tp_cpu_group,
-                            tp_size=self._tp_size,
-                            tp_rank=self._tp_rank,
-                            local_error=chunk_error,
-                            action="tpu_delta.all_gather",
-                        )
                     chunk_weights = self._gather_chunk(
                         chunk_names,
                         sync_end=not drop_mid_sync,
                         batch_ag=batch_ag,
                         prof_stats=prof_stats,
+                        agree=agree_before_gather,
                     )
                     if is_final:
                         final_weights = chunk_weights
@@ -2604,6 +2627,9 @@ class Receiver:
                         if prof_stats is not None:
                             prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
                     del chunk_weights
+                except _AgreedFailure:
+                    # The peers failed with this rank at the pre-collective agreement.
+                    raise
                 except BaseException as exc:  # noqa: BLE001 — agree across TP before the next collective
                     chunk_error = exc
                 if is_final:
@@ -2925,160 +2951,198 @@ class Receiver:
                     drop_mid_sync=drop_mid_sync,
                     prof_stats=prof_stats,
                 )
-                h2d_ok = True
-                local_dirty_names = []
-            local_dirty_set = set(local_dirty_names)
-            dirty_pretiled_names = (
-                [n for n in local_dirty_names if n in self._pretiled_names]
-                if self._pretiled_names
-                else []
-            )
-            dirty_ws_chunks = (
-                [
-                    c
-                    for c in self._ws_chunks
-                    if not c.name_set.isdisjoint(local_dirty_set)
-                ]
-                if self._raw_h2d_mode == 3
-                else []
-            )
-            use_ws_all = (
-                self._raw_h2d_mode == 2
-                and self._ws is not None
-                and bool(self._ws_names)
-                and self._ws_name_set.issubset(local_dirty_names)
-                and (load_chunk is None or self._ws_total_bytes <= h2d_chunk_bytes)
-            )
-            # Mode 2 handles only complete groups. Sparse updates use ordinary H2D.
-            rem_local_names = [
-                n
-                for n in local_dirty_names
-                if n not in self._pretiled_names
-                and not ((use_ws_all or dirty_ws_chunks) and n in self._ws_name_set)
-            ]
-            if unit_installer is not None:
-                pass
-            elif load_chunk is None:
-                gather_chunks = [agreed_gather_names] if agreed_gather_names else []
-                local_chunks = [rem_local_names] if rem_local_names else []
-                chunk_count = (
-                    len(gather_chunks)
-                    + int(use_ws_all)
-                    + len(dirty_ws_chunks)
-                    + len(local_chunks)
-                    + int(bool(dirty_pretiled_names))
+            else:
+                local_dirty_set = set(local_dirty_names)
+                dirty_pretiled_names = (
+                    [n for n in local_dirty_names if n in self._pretiled_names]
+                    if self._pretiled_names
+                    else []
                 )
-                if gather_chunks:
-                    final_weights.extend(
-                        self._gather_chunk(
-                            gather_chunks[0],
+                dirty_ws_chunks = (
+                    [
+                        c
+                        for c in self._ws_chunks
+                        if not c.name_set.isdisjoint(local_dirty_set)
+                    ]
+                    if self._raw_h2d_mode == 3
+                    else []
+                )
+                use_ws_all = (
+                    self._raw_h2d_mode == 2
+                    and self._ws is not None
+                    and bool(self._ws_names)
+                    and self._ws_name_set.issubset(local_dirty_names)
+                    and (load_chunk is None or self._ws_total_bytes <= h2d_chunk_bytes)
+                )
+                # Mode 2 handles only complete groups. Sparse updates use ordinary H2D.
+                rem_local_names = [
+                    n
+                    for n in local_dirty_names
+                    if n not in self._pretiled_names
+                    and not ((use_ws_all or dirty_ws_chunks) and n in self._ws_name_set)
+                ]
+                if load_chunk is None:
+                    gather_chunks = [agreed_gather_names] if agreed_gather_names else []
+                    local_chunks = [rem_local_names] if rem_local_names else []
+                    chunk_count = (
+                        len(gather_chunks)
+                        + int(use_ws_all)
+                        + len(dirty_ws_chunks)
+                        + len(local_chunks)
+                        + int(bool(dirty_pretiled_names))
+                    )
+                    if gather_chunks:
+                        final_weights.extend(
+                            self._gather_chunk(
+                                gather_chunks[0],
+                                sync_end=not drop_mid_sync,
+                                batch_ag=batch_ag,
+                                prof_stats=prof_stats,
+                            )
+                        )
+                    if use_ws_all or dirty_ws_chunks or local_chunks or dirty_pretiled_names:
+                        t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                        if dirty_ws_chunks:
+                            for ws_chunk in dirty_ws_chunks:
+                                final_weights.extend(
+                                    self._ws3d_h2d_chunk(
+                                        ws_chunk,
+                                        dirty_set=local_dirty_set,
+                                        prof_stats=prof_stats,
+                                        emit_grouped_experts=emit_grouped_experts,
+                                    )
+                                )
+                        elif use_ws_all:
+                            final_weights.extend(self._ws_h2d_all(prof_stats=prof_stats))
+                        if local_chunks:
+                            final_weights.extend(
+                                self._h2d_chunk(
+                                    local_chunks[0],
+                                    sync_end=not drop_mid_sync,
+                                    prof_stats=prof_stats,
+                                )
+                            )
+                        if dirty_pretiled_names:
+                            self._pretiled_h2d_direct(
+                                dirty_pretiled_names, prof_stats=prof_stats
+                            )
+                        if prof_stats is not None:
+                            prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
+                else:
+                    # Run gather chunks first in lockstep across TP; if no rank has local tensors,
+                    # return the last gather chunk so plugin_weight_update still receives weights.
+                    gather_chunks = _split_h2d_chunks(
+                        agreed_gather_names, self._specs, h2d_chunk_bytes
+                    )
+                    local_chunks = _split_h2d_chunks(
+                        rem_local_names, self._specs, h2d_chunk_bytes
+                    )
+                    chunk_count = (
+                        len(gather_chunks)
+                        + int(use_ws_all)
+                        + len(dirty_ws_chunks)
+                        + len(local_chunks)
+                        + int(bool(dirty_pretiled_names))
+                    )
+                    inline_gather = gather_chunks if any_local else gather_chunks[:-1]
+                    for chunk_names in inline_gather:
+                        chunk_error: BaseException | None = None
+                        try:
+                            chunk_weights = self._gather_chunk(
+                                chunk_names,
+                                sync_end=not drop_mid_sync,
+                                batch_ag=batch_ag,
+                                prof_stats=prof_stats,
+                            )
+                            t_gl0 = time.perf_counter() if prof_stats is not None else 0.0
+                            load_chunk(chunk_weights)
+                            # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
+                            self._sync_device()
+                            if prof_stats is not None:
+                                prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
+                            del chunk_weights
+                        except BaseException as exc:  # noqa: BLE001 — agree across TP before next chunk
+                            chunk_error = exc
+                        if self._tp_gathered_count:
+                            try:
+                                self._agree_across_tp(
+                                    self._tp_cpu_group,
+                                    tp_size=self._tp_size,
+                                    tp_rank=self._tp_rank,
+                                    local_error=chunk_error,
+                                    action="tpu_delta.install_chunk",
+                                )
+                            except BaseException:
+                                already_agreed_failure = True
+                                with self._cond:
+                                    self._committed_version = None
+                                raise
+                        elif chunk_error is not None:
+                            raise chunk_error
+                    if not any_local and gather_chunks:
+                        t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
+                        final_weights = self._gather_chunk(
+                            gather_chunks[-1],
                             sync_end=not drop_mid_sync,
                             batch_ag=batch_ag,
                             prof_stats=prof_stats,
                         )
-                    )
-                if use_ws_all or dirty_ws_chunks or local_chunks or dirty_pretiled_names:
-                    t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
-                    if dirty_ws_chunks:
-                        for ws_chunk in dirty_ws_chunks:
-                            final_weights.extend(
-                                self._ws3d_h2d_chunk(
+                        if prof_stats is not None:
+                            prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
+                    else:
+                        # Rank-local chunks run without per-chunk TP barriers so asymmetric EP counts never hang.
+                        if dirty_ws_chunks:
+                            inline_ws_chunks = (
+                                dirty_ws_chunks if local_chunks else dirty_ws_chunks[:-1]
+                            )
+                            for ws_chunk in inline_ws_chunks:
+                                t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                                chunk_weights = self._ws3d_h2d_chunk(
                                     ws_chunk,
                                     dirty_set=local_dirty_set,
                                     prof_stats=prof_stats,
                                     emit_grouped_experts=emit_grouped_experts,
                                 )
-                            )
-                    elif use_ws_all:
-                        final_weights.extend(self._ws_h2d_all(prof_stats=prof_stats))
-                    if local_chunks:
-                        final_weights.extend(
-                            self._h2d_chunk(
-                                local_chunks[0],
+                                t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
+                                load_chunk(chunk_weights)
+                                self._sync_device()
+                                if prof_stats is not None:
+                                    t_ll1 = time.perf_counter()
+                                    prof_stats["local_h2d_s"] += t_ll0 - t_lh0
+                                    prof_stats["local_load_s"] += t_ll1 - t_ll0
+                                del chunk_weights
+                            if not local_chunks:
+                                t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
+                                final_weights = self._ws3d_h2d_chunk(
+                                    dirty_ws_chunks[-1],
+                                    dirty_set=local_dirty_set,
+                                    prof_stats=prof_stats,
+                                    emit_grouped_experts=emit_grouped_experts,
+                                )
+                                if prof_stats is not None:
+                                    prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
+                        elif use_ws_all:
+                            t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                            ws_weights = self._ws_h2d_all(prof_stats=prof_stats)
+                            if local_chunks:
+                                t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
+                                load_chunk(ws_weights)
+                                self._sync_device()
+                                if prof_stats is not None:
+                                    t_ll1 = time.perf_counter()
+                                    prof_stats["local_h2d_s"] += t_ll0 - t_lh0
+                                    prof_stats["local_load_s"] += t_ll1 - t_ll0
+                                del ws_weights
+                            else:
+                                final_weights = ws_weights
+                                if prof_stats is not None:
+                                    prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
+                        for chunk_names in local_chunks[:-1]:
+                            t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                            chunk_weights = self._h2d_chunk(
+                                chunk_names,
                                 sync_end=not drop_mid_sync,
                                 prof_stats=prof_stats,
-                            )
-                        )
-                    if dirty_pretiled_names:
-                        self._pretiled_h2d_direct(
-                            dirty_pretiled_names, prof_stats=prof_stats
-                        )
-                    if prof_stats is not None:
-                        prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
-            else:
-                # Run gather chunks first in lockstep across TP; if no rank has local tensors,
-                # return the last gather chunk so plugin_weight_update still receives weights.
-                gather_chunks = _split_h2d_chunks(
-                    agreed_gather_names, self._specs, h2d_chunk_bytes
-                )
-                local_chunks = _split_h2d_chunks(
-                    rem_local_names, self._specs, h2d_chunk_bytes
-                )
-                chunk_count = (
-                    len(gather_chunks)
-                    + int(use_ws_all)
-                    + len(dirty_ws_chunks)
-                    + len(local_chunks)
-                    + int(bool(dirty_pretiled_names))
-                )
-                inline_gather = gather_chunks if any_local else gather_chunks[:-1]
-                for chunk_names in inline_gather:
-                    chunk_error: BaseException | None = None
-                    try:
-                        chunk_weights = self._gather_chunk(
-                            chunk_names,
-                            sync_end=not drop_mid_sync,
-                            batch_ag=batch_ag,
-                            prof_stats=prof_stats,
-                        )
-                        t_gl0 = time.perf_counter() if prof_stats is not None else 0.0
-                        load_chunk(chunk_weights)
-                        # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
-                        self._sync_device()
-                        if prof_stats is not None:
-                            prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
-                        del chunk_weights
-                    except BaseException as exc:  # noqa: BLE001 — agree across TP before next chunk
-                        chunk_error = exc
-                    if self._tp_gathered_count:
-                        try:
-                            self._agree_across_tp(
-                                self._tp_cpu_group,
-                                tp_size=self._tp_size,
-                                tp_rank=self._tp_rank,
-                                local_error=chunk_error,
-                                action="tpu_delta.install_chunk",
-                            )
-                        except BaseException:
-                            already_agreed_failure = True
-                            with self._cond:
-                                self._committed_version = None
-                            raise
-                    elif chunk_error is not None:
-                        raise chunk_error
-                if not any_local and gather_chunks:
-                    t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
-                    final_weights = self._gather_chunk(
-                        gather_chunks[-1],
-                        sync_end=not drop_mid_sync,
-                        batch_ag=batch_ag,
-                        prof_stats=prof_stats,
-                    )
-                    if prof_stats is not None:
-                        prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
-                else:
-                    # Rank-local chunks run without per-chunk TP barriers so asymmetric EP counts never hang.
-                    if dirty_ws_chunks:
-                        inline_ws_chunks = (
-                            dirty_ws_chunks if local_chunks else dirty_ws_chunks[:-1]
-                        )
-                        for ws_chunk in inline_ws_chunks:
-                            t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
-                            chunk_weights = self._ws3d_h2d_chunk(
-                                ws_chunk,
-                                dirty_set=local_dirty_set,
-                                prof_stats=prof_stats,
-                                emit_grouped_experts=emit_grouped_experts,
                             )
                             t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
                             load_chunk(chunk_weights)
@@ -3088,60 +3152,19 @@ class Receiver:
                                 prof_stats["local_h2d_s"] += t_ll0 - t_lh0
                                 prof_stats["local_load_s"] += t_ll1 - t_ll0
                             del chunk_weights
-                        if not local_chunks:
+                        if local_chunks:
                             t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
-                            final_weights = self._ws3d_h2d_chunk(
-                                dirty_ws_chunks[-1],
-                                dirty_set=local_dirty_set,
+                            final_weights = self._h2d_chunk(
+                                local_chunks[-1],
+                                sync_end=not drop_mid_sync,
                                 prof_stats=prof_stats,
-                                emit_grouped_experts=emit_grouped_experts,
                             )
                             if prof_stats is not None:
                                 prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
-                    elif use_ws_all:
-                        t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
-                        ws_weights = self._ws_h2d_all(prof_stats=prof_stats)
-                        if local_chunks:
-                            t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
-                            load_chunk(ws_weights)
-                            self._sync_device()
-                            if prof_stats is not None:
-                                t_ll1 = time.perf_counter()
-                                prof_stats["local_h2d_s"] += t_ll0 - t_lh0
-                                prof_stats["local_load_s"] += t_ll1 - t_ll0
-                            del ws_weights
-                        else:
-                            final_weights = ws_weights
-                            if prof_stats is not None:
-                                prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
-                    for chunk_names in local_chunks[:-1]:
-                        t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
-                        chunk_weights = self._h2d_chunk(
-                            chunk_names,
-                            sync_end=not drop_mid_sync,
-                            prof_stats=prof_stats,
-                        )
-                        t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
-                        load_chunk(chunk_weights)
-                        self._sync_device()
-                        if prof_stats is not None:
-                            t_ll1 = time.perf_counter()
-                            prof_stats["local_h2d_s"] += t_ll0 - t_lh0
-                            prof_stats["local_load_s"] += t_ll1 - t_ll0
-                        del chunk_weights
-                    if local_chunks:
-                        t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
-                        final_weights = self._h2d_chunk(
-                            local_chunks[-1],
-                            sync_end=not drop_mid_sync,
-                            prof_stats=prof_stats,
-                        )
-                        if prof_stats is not None:
-                            prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
-                    if dirty_pretiled_names:
-                        self._pretiled_h2d_direct(
-                            dirty_pretiled_names, prof_stats=prof_stats
-                        )
+                        if dirty_pretiled_names:
+                            self._pretiled_h2d_direct(
+                                dirty_pretiled_names, prof_stats=prof_stats
+                            )
             h2d_ok = True
         except _AgreedFailure as exc:
             with self._cond:

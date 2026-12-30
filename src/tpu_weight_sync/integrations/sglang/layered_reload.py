@@ -41,6 +41,8 @@ from tpu_weight_sync.contracts import unit_of
 logger = logging.getLogger(__name__)
 
 LAYERED_RELOAD_ENV = "SGLANG_TPU_DELTA_LAYERED_RELOAD"
+# The ``sglang.srt.plugins`` entry point of this package (pyproject.toml); ``SGLANG_PLUGINS`` names it.
+PLUGIN_NAME = "tpu_weight_sync_hooks"
 
 # model -> the LayeredReload of the weight-update session open on it. A session that
 # failed between a restore and its post-processing stays here with its begun units.
@@ -86,8 +88,10 @@ class LayeredReload:
             unit = unit_of(path_of.get(id(module), ""))
             self._modules_of_unit.setdefault(unit, []).append((module, quant_method))
         self._begun_units: list[int] = []
-        # Units an earlier session restored and never post-processed; the receiver reloads them.
+        # Units an earlier session restored and never post-processed; the receiver reloads them
+        # with the dirty ones, and this session may not close until each was ended again.
         self.stale_units = stale_units
+        self._unrepaired_stale: set[int] = set(stale_units)
         self.driven = False
         self.units_done = 0
         self.restore_s = 0.0
@@ -96,6 +100,11 @@ class LayeredReload:
     @property
     def begun_units(self) -> tuple[int, ...]:
         return tuple(self._begun_units)
+
+    @property
+    def unrepaired_units(self) -> tuple[int, ...]:
+        """Units holding restored, unprocessed weights: begun here, or stale and not yet ended here."""
+        return tuple(sorted(set(self._begun_units) | self._unrepaired_stale))
 
     def begin_unit(self, unit: int) -> None:
         """Give the modules of ``unit`` their checkpoint shapes back, ready to be loaded."""
@@ -134,13 +143,25 @@ class LayeredReload:
         # from uninitialized memory; fail the reload instead.
         raise_if_reload_left_sentinels()
         self._begun_units.remove(unit)
+        self._unrepaired_stale.discard(unit)
         self.units_done += 1
         self.process_s += time.perf_counter() - t0
 
     def finish(self) -> None:
-        """Post-process whatever is still begun (the unit whose last chunk the scheduler loaded)."""
+        """Post-process whatever is still begun (the unit whose last chunk the scheduler loaded).
+
+        Fails if a stale unit was not reloaded in this session: its weights are still the
+        NaN-filled checkpoint-shaped tensors of the restore, and closing the session would
+        serve them.
+        """
         for unit in list(self._begun_units):
             self.end_unit(unit)
+        if self._unrepaired_stale:
+            raise RuntimeError(
+                f"layered reload: units {sorted(self._unrepaired_stale)} were restored by an earlier "
+                "session and not reloaded in this one; the engine must take a tpu-delta install "
+                "before serving"
+            )
 
 
 def defer_restore_for_layered_reload(original_fn, model, target_device):
@@ -152,7 +173,7 @@ def defer_restore_for_layered_reload(original_fn, model, target_device):
         # The previous session failed between a restore and its post-processing, so
         # these units hold NaN-filled checkpoint-shaped weights. The next install
         # reloads them in full from the mirror.
-        stale_units = tuple(sorted(set(stale.begun_units) | set(stale.stale_units)))
+        stale_units = stale.unrepaired_units
         if stale_units:
             logger.warning(
                 "layered reload: the previous session left units %s restored and unprocessed",
@@ -166,8 +187,8 @@ def finish_layered_reload_around_postprocess(original_fn, model, target_device):
     reload = _OPEN_RELOADS.get(model)
     if reload is None:
         return original_fn(model, target_device)
-    # Keep the session registered until every begun unit is processed, so a failure here
-    # leaves its units known to the next session.
+    # Keep the session registered until every begun unit is processed and every stale
+    # unit was reloaded, so a failure here leaves its units known to the next session.
     reload.finish()
     del _OPEN_RELOADS[model]
     if not reload.driven:
@@ -218,3 +239,25 @@ def register_hooks() -> None:
     """``sglang.srt.plugins`` entry point: register the two loader hooks; ``load_plugins`` applies them."""
     for target, hook, hook_type in HOOK_SPECS:
         HookRegistry.register(target, hook, hook_type)
+
+
+def hooks_active() -> bool:
+    """Both loader hooks are registered and ``HookRegistry.apply_hooks`` patched their targets."""
+    return all(
+        target in HookRegistry._patched and any(h is hook for _, h, _ in HookRegistry._hooks.get(target, ()))
+        for target, hook, _ in HOOK_SPECS
+    )
+
+
+def require_hooks_active() -> None:
+    """Refuse a layered receiver on an engine whose loader still restores every module at once.
+
+    Without the hooks ``begin_weight_update`` restores the whole model to BF16 before any
+    ``tpu_delta.install`` runs, which an FP8 engine sized for FP8 weights cannot hold.
+    """
+    if not hooks_active():
+        raise RuntimeError(
+            f"{LAYERED_RELOAD_ENV}=1 requires the {PLUGIN_NAME!r} loader hooks, which are not applied on "
+            "this engine; install tpu-weight-sync in the engine environment and, if SGLANG_PLUGINS is set, "
+            f"list {PLUGIN_NAME}"
+        )

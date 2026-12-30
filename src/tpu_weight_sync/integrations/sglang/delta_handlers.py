@@ -29,6 +29,7 @@ from tpu_weight_sync.integrations.sglang.layered_reload import (
     LAYERED_RELOAD_ENV,
     layered_reload_enabled,
     open_reload,
+    require_hooks_active,
 )
 from tpu_weight_sync.integrations.sglang.raiden_handlers import accepts_grouped_expert_keys
 from tpu_weight_sync.raiden.receiver import (
@@ -298,6 +299,9 @@ def init_receiver(
         )
     model_config = runner.model_config
     layered = layered_reload_enabled()
+    if layered:
+        # begin_weight_update runs before any install; without the hooks it restores the whole model.
+        require_hooks_active()
     if model_config.quantization is not None and not (layered and model_config.quantization == "fp8"):
         raise ValueError(
             "tpu-delta requires unquantized BF16 rollout engines, got "

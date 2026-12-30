@@ -22,20 +22,6 @@ RELOAD_MODE_DIRECT = "direct"
 RELOAD_MODE_LAYERED = "layered"
 RELOAD_MODES = frozenset({RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED})
 
-NON_LAYER_UNIT = -1
-# A tensor name or module path belongs to the layer its first "layers.<i>" names.
-_UNIT_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
-
-
-def unit_of(name: str) -> int:
-    """Layer index a weight name or module path belongs to; ``NON_LAYER_UNIT`` when it names none.
-
-    The receiver chunks and reloads weights by this unit and an engine restores and
-    re-quantizes its modules by it, so both sides must bucket the same way.
-    """
-    match = _UNIT_RE.search(name)
-    return int(match.group(1)) if match is not None else NON_LAYER_UNIT
-
 
 class ShardBlock(NamedTuple):
     """Single-axis even shard owned by one rank: slice ``index`` of ``count`` along ``dim``."""
@@ -74,6 +60,21 @@ class SyncReceipt:
     weight_version: int
     snapshot_hashes: Mapping[str, str]
     stream_id: str | None = None
+
+
+NON_LAYER_UNIT = -1
+# A tensor name or module path belongs to the layer its first "layers.<i>" names.
+_UNIT_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+
+def unit_of(name: str) -> int:
+    """Layer index a weight name or module path belongs to; ``NON_LAYER_UNIT`` when it names none.
+
+    The receiver chunks and reloads weights by this unit and an engine restores and
+    re-quantizes its modules by it, so both sides must bucket the same way.
+    """
+    match = _UNIT_RE.search(name)
+    return int(match.group(1)) if match is not None else NON_LAYER_UNIT
 
 
 class UnitInstaller(Protocol):
@@ -121,14 +122,14 @@ class EngineWeightSink(Protocol):
 
 
 __all__ = [
-    "NON_LAYER_UNIT",
     "RELOAD_MODES",
     "RELOAD_MODE_DIRECT",
     "RELOAD_MODE_LAYERED",
     "EngineWeightSink",
     "ShardBlock",
     "SyncReceipt",
-    "UnitInstaller",
     "WeightManifest",
+    "NON_LAYER_UNIT",
+    "UnitInstaller",
     "unit_of",
 ]
