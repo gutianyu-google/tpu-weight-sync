@@ -5,13 +5,25 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from sglang.srt.platforms.interface import WeightUpdateReceiver
+
 from tpu_weight_sync.ici import shared_slice
+
+
+class _SglangSharedSliceReceiver(WeightUpdateReceiver):
+    """Adapt ``SharedSliceReceiver`` to SGLang's ``WeightUpdateReceiver`` contract."""
+
+    def __init__(self, inner: shared_slice.SharedSliceReceiver) -> None:
+        self._inner = inner
+
+    def receive(self, names, dtypes, shapes, device):
+        return self._inner.receive(names, dtypes, shapes, device)
 
 
 def create_shared_slice_receiver(backend: str, *, tp_rank: int):
     if backend != shared_slice.BACKEND_NAME:
         return None
-    return shared_slice.receiver(tp_rank)
+    return _SglangSharedSliceReceiver(shared_slice.receiver(tp_rank))
 
 
 def get_bootstrap() -> SimpleNamespace:
