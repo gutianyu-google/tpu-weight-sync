@@ -8,7 +8,7 @@ import zstandard as zstd
 
 _GAP = Struct("<IB")
 U32_MAX = 2**32 - 1
-# Compare 64-bit words one block at a time; two blocks of this size stay in the L2 cache.
+# Compare 64-bit words one block at a time; a 2 MiB block stays resident in the last-level cache.
 _SCAN_WORDS = 1 << 18
 
 
@@ -63,7 +63,8 @@ def _changed_indices(words: np.ndarray, previous: np.ndarray) -> np.ndarray:
 
     A delta changes a few percent of the elements, so compare 64-bit words first and expand only the
     words that differ. A block in which more than a quarter of the words differ switches the rest of
-    the array to the direct scan, which is cheaper from that density on.
+    the array to the direct scan; uniformly spread changes reach that from about 7 % of the elements
+    (1 - 0.75 ** 0.25), where the word-level search stops paying off.
     """
     head = words.size - words.size % 4
     wide = words[:head].view("<u8")
