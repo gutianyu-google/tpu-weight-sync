@@ -109,7 +109,12 @@ def pack(tensors: list[torch.Tensor]) -> torch.Tensor:
 
 
 def _devices_per_host() -> int:
-    return int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST)
+    # not ``int(value or default)``: "0" is a truthy string and would read as 0 devices per host
+    value = os.environ.get(DEVICES_PER_HOST_ENV_VAR)
+    devices_per_host = int(value) if value else DEFAULT_DEVICES_PER_HOST
+    if devices_per_host < 1:
+        raise ValueError(f"{DEVICES_PER_HOST_ENV_VAR}={value}: expected at least 1 device per host")
+    return devices_per_host
 
 
 def _local_world_size(world_size: int) -> int:
@@ -117,23 +122,40 @@ def _local_world_size(world_size: int) -> int:
     return min(world_size, _devices_per_host())
 
 
+# ``enter_slice_env``, ``_join_slice`` and ``join_trainer`` assume each job is one contiguous block
+# of slice ranks (``slice rank = offset + job rank``), and the engine-side LOCAL_RANK restore assumes
+# the block is host-aligned. ``pair_sources(strategy="same_chip")`` interleaves the two jobs' ranks
+# per chip; using it over several hosts needs these three functions updated for non-contiguous jobs.
 def enter_slice_env(shared: SharedSlice) -> JobRank:
     """Swap the engine worker's job ``RANK`` / ``WORLD_SIZE`` for the slice-wide ones ``libtpu`` reads.
 
     Checked before the env changes: a rank past the slice would wait in the slice builder for a
-    peer that never comes.
+    peer that never comes, and an engine whose ranks straddle a host boundary off a host's first
+    device would get no ``LOCAL_RANK == 0`` leader on its further host once ``join_engine``
+    restores ``job rank % devices per host``.
     """
     job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
+    devices_per_host = _devices_per_host()
     if shared.rank_offset < 0 or shared.rank_offset + job.size > shared.size:
         raise ValueError(
             f"{ENGINE_ENV_VAR}: an engine of {job.size} ranks at slice rank offset {shared.rank_offset} "
             f"does not fit in a slice of {shared.size} ranks"
         )
+    if not 0 <= job.rank < job.size:
+        raise ValueError(f"RANK={job.rank} is not a rank of an engine of WORLD_SIZE={job.size}")
+    first_host = shared.rank_offset // devices_per_host
+    last_host = (shared.rank_offset + job.size - 1) // devices_per_host
+    if first_host != last_host and (shared.rank_offset % devices_per_host or job.size % devices_per_host):
+        raise ValueError(
+            f"{ENGINE_ENV_VAR}: an engine of {job.size} ranks at slice rank offset {shared.rank_offset} straddles "
+            f"hosts {first_host}-{last_host} of {devices_per_host} devices each: an engine over several hosts "
+            f"must start on a host's first device and fill whole hosts"
+        )
     slice_rank = shared.rank_offset + job.rank
     os.environ["RANK"] = str(slice_rank)
     # torch_tpu pins the device to LOCAL_RANK; on a further host the slice rank carries that
     # host's offset, which the host's device numbering does not
-    os.environ["LOCAL_RANK"] = str(slice_rank % _devices_per_host())
+    os.environ["LOCAL_RANK"] = str(slice_rank % devices_per_host)
     os.environ["WORLD_SIZE"] = str(shared.size)
     os.environ["LOCAL_WORLD_SIZE"] = str(_local_world_size(shared.size))
     return job
