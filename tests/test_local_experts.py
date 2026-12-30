@@ -8,8 +8,8 @@ torch = pytest.importorskip("torch")
 from torch.distributed.tensor import DTensor, Shard  # noqa: E402
 from torch.distributed.tensor.placement_types import _StridedShard  # noqa: E402
 
-from tpu_weight_sync.delta.adapters import route_shard  # noqa: E402
 from tpu_weight_sync.delta.manifest import singleton_fsdp_expert_block  # noqa: E402
+from tpu_weight_sync.delta.sender import _route_shard as route_shard  # noqa: E402
 
 
 def test_local_experts():

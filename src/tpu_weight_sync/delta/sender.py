@@ -17,7 +17,7 @@ import zlib
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import Any, NamedTuple
+from typing import Any
 
 import numpy as np
 import torch
@@ -48,6 +48,7 @@ from tpu_weight_sync.delta.coordinator import (
     _parse_host_port,
     _validate_endpoint_modes,
 )
+from tpu_weight_sync.contracts import ShardBlock
 from tpu_weight_sync.delta.placement import ExpertPlacement
 
 logger = logging.getLogger(__name__)
@@ -303,14 +304,6 @@ def _is_tp_sharded_non_expert(
         and global_shape[0] % tp_size == 0
         and math.prod(global_shape) * dtype_nbytes >= _MIN_TP_SHARD_BYTES
     )
-
-
-class ShardBlock(NamedTuple):
-    """Single-axis even shard owned by this rank: slice index of count along dim."""
-
-    dim: int
-    count: int
-    index: int
 
 
 _LocalWeight = tuple[str, torch.Tensor, ShardBlock | None]

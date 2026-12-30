@@ -1,0 +1,280 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single owner of the shared TPU slice wire contract, packing, and send/recv membership.
+
+The trainer and inference engine are two jobs of one physical TPU slice. ``libtpu`` builds
+the slice from the slice-wide ``RANK`` / ``WORLD_SIZE``, while each job's PyTorch world keeps
+its own ranks via ``TORCH_TPU_JOB_DEVICE_IDS``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any
+
+import torch
+import torch.distributed as dist
+
+logger = logging.getLogger(__name__)
+
+TRAINER_ENV_VAR = "MILES_TPU_SHARED_SLICE"
+ENGINE_ENV_VAR = "SGLANG_TPU_SHARED_SLICE"
+DEVICES_PER_HOST_ENV_VAR = "TORCH_TPU_DEVICES_PER_HOST"
+DEFAULT_DEVICES_PER_HOST = 8
+BACKEND_NAME = "tpu_shared_slice"
+TRANSFER_ALIGN_BYTES = 4096
+
+_JOIN_TIMEOUT = timedelta(minutes=30)
+_SEND_TIMEOUT = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class SharedSlice:
+    rank_offset: int
+    size: int
+    store_host: str
+    store_port: int
+
+
+@dataclass(frozen=True)
+class JobRank:
+    rank: int
+    size: int
+
+
+@dataclass
+class _Membership:
+    backend: dist.ProcessGroup
+    store: dist.Store
+    slice_rank: int
+    next_tags: dict[int, int] = field(default_factory=dict)
+
+
+_membership: _Membership | None = None
+
+
+def spec(env_var: str = TRAINER_ENV_VAR) -> SharedSlice | None:
+    value = os.environ.get(env_var)
+    if not value:
+        return None
+    offset, size, address = value.split(",")
+    host, port = address.rsplit(":", 1)
+    return SharedSlice(int(offset), int(size), host, int(port))
+
+
+def bucket_names_key(src_slice_rank: int, dst_slice_rank: int, tag: int) -> str:
+    """Store key under which the trainer posts a bucket's HF tensor names."""
+    return f"bucket_names:{src_slice_rank}:{dst_slice_rank}:{tag}"
+
+
+def source_rank_key(dst_slice_rank: int) -> str:
+    """Store key under which the trainer posts the slice rank that sends to ``dst_slice_rank``."""
+    return f"source_rank:{dst_slice_rank}"
+
+
+def packed_regions(numels: list[int], dtypes: list[torch.dtype]) -> list[tuple[int, int]]:
+    """Return ``(byte offset, padded byte size)`` per tensor, each rounded up to 4 KiB."""
+    regions: list[tuple[int, int]] = []
+    offset = 0
+    for numel, dtype in zip(numels, dtypes, strict=True):
+        blocks = max(1, math.ceil(numel * dtype.itemsize / TRANSFER_ALIGN_BYTES))
+        size = blocks * TRANSFER_ALIGN_BYTES
+        regions.append((offset, size))
+        offset += size
+    return regions
+
+
+def pack(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """Pack tensors into one 4 KiB-aligned ``int16`` buffer for ``CopyToRemoteDevice``.
+
+    One buffer per bucket avoids crashing ``libtpu`` on many small sends; ``int16`` avoids
+    padding a 1-byte trailing axis of 2 to a full TPU tile (~64x inflation).
+    """
+    regions = packed_regions([t.numel() for t in tensors], [t.dtype for t in tensors])
+    pieces: list[torch.Tensor] = []
+    for tensor, (_, size) in zip(tensors, regions, strict=True):
+        if tensor.dtype.itemsize % 2 != 0:
+            raise ValueError(f"cannot pack {tensor.dtype} into 16-bit words")
+        words = tensor.detach().reshape(-1).view(torch.int16)
+        pieces += [words, words.new_zeros(size // 2 - words.numel())]
+    return torch.cat(pieces)
+
+
+def enter_slice_env(shared: SharedSlice) -> JobRank:
+    """Swap the worker's job ``RANK`` / ``WORLD_SIZE`` for the slice-wide ones ``libtpu`` reads."""
+    job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
+    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(shared.rank_offset + job.rank)
+    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+    return job
+
+
+def _join_slice(
+    shared: SharedSlice,
+    *,
+    job: JobRank,
+    timeout: timedelta,
+    restore_local_rank: bool,
+) -> _Membership:
+    from torch._C._distributed_c10d import PrefixStore
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    slice_rank = shared.rank_offset + job.rank
+    device_id = tpu_distributed.global_device_id()
+    store = dist.TCPStore(shared.store_host, shared.store_port, shared.size, slice_rank == 0, _JOIN_TIMEOUT)
+    store.set(f"device:{slice_rank}", str(device_id))
+    os.environ["TORCH_TPU_JOB_DEVICE_IDS"] = ",".join(
+        store.get(f"device:{shared.rank_offset + rank}").decode() for rank in range(job.size)
+    )
+    backend = tpu_distributed.create_process_group(
+        PrefixStore(BACKEND_NAME, store), slice_rank, shared.size, timeout
+    )
+    os.environ["RANK"] = str(job.rank)
+    if restore_local_rank:
+        os.environ["LOCAL_RANK"] = str(job.rank)
+    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job.size)
+    return _Membership(backend=backend, store=store, slice_rank=slice_rank)
+
+
+def join_trainer(
+    shared: SharedSlice,
+    *,
+    job_rank: int,
+    job_size: int,
+    node_rank_env_var: str = "MILES_RAY_NODE_RANK",
+) -> None:
+    """Validate host/device alignment and join the shared slice before the first TPU op."""
+    global _membership
+    slice_rank = shared.rank_offset + job_rank
+    devices_per_host = int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST)
+    host, device = divmod(slice_rank, devices_per_host)
+    node_rank = os.environ.get(node_rank_env_var)
+    if node_rank is not None and int(node_rank) != host:
+        raise RuntimeError(f"slice rank {slice_rank} belongs on host {host}, not on {node_rank_env_var}={node_rank}")
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if local_rank != device:
+        raise RuntimeError(
+            f"slice rank {slice_rank} belongs on device {device} of host {host}, not on device {local_rank}: "
+            f"order the Ray nodes by slice host with {node_rank_env_var}"
+        )
+    os.environ["RANK"] = str(slice_rank)
+    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+    os.environ.setdefault("MASTER_ADDR", shared.store_host)
+    os.environ.setdefault("MASTER_PORT", str(shared.store_port))
+    _membership = _join_slice(
+        shared,
+        job=JobRank(job_rank, job_size),
+        timeout=_SEND_TIMEOUT,
+        restore_local_rank=False,
+    )
+
+
+def join_engine(shared: SharedSlice, job: JobRank) -> None:
+    """Join the shared slice from an inference worker and restore its job env."""
+    global _membership
+    _membership = _join_slice(shared, job=job, timeout=_JOIN_TIMEOUT, restore_local_rank=True)
+    logger.info(
+        "Joined the shared TPU slice as rank %d of %d (job devices %s)",
+        _membership.slice_rank,
+        shared.size,
+        os.environ["TORCH_TPU_JOB_DEVICE_IDS"],
+    )
+
+
+def joined() -> bool:
+    return _membership is not None
+
+
+def reset_tags() -> None:
+    assert _membership is not None, "shared slice is not joined"
+    _membership.next_tags.clear()
+
+
+def post_sources(source_of: dict[int, int]) -> None:
+    assert _membership is not None, "shared slice is not joined"
+    for dst_slice_rank, src_slice_rank in source_of.items():
+        _membership.store.set(source_rank_key(dst_slice_rank), str(src_slice_rank))
+
+
+def send(packed: torch.Tensor, dst_slice_rank: int, *, names: list[str]) -> None:
+    assert _membership is not None, "shared slice is not joined"
+    tag = _membership.next_tags[dst_slice_rank] = _membership.next_tags.get(dst_slice_rank, 0) + 1
+    key = bucket_names_key(_membership.slice_rank, dst_slice_rank, tag)
+    _membership.store.set(key, json.dumps(names))
+    _membership.backend.send([packed], dst_slice_rank, tag).wait()
+
+
+class SharedSliceBucket(list[tuple[str, torch.Tensor]]):
+    """One rank's partial update. Disk checkpoint iterators never carry this marker."""
+
+    incremental: bool = True
+
+
+def _dtype(dtype: str | torch.dtype) -> torch.dtype:
+    return dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)
+
+
+class SharedSliceReceiver:
+    """Receives each update bucket from the trainer slice rank paired with this rank."""
+
+    def __init__(
+        self,
+        backend: Any,
+        store: Any,
+        src_slice_rank: int,
+        slice_rank: int,
+    ) -> None:
+        self._backend = backend
+        self._store = store
+        self._src_slice_rank = src_slice_rank
+        self._slice_rank = slice_rank
+        self._next_tag = 0
+
+    def receive(
+        self,
+        names: list[str],
+        dtypes: list[str | torch.dtype],
+        shapes: list[list[int]],
+        device: torch.device | str,
+    ) -> list[tuple[str, torch.Tensor]]:
+        """Ignore rank 0's ``names``; read this rank's own posted names from the store."""
+        resolved_dtypes = [_dtype(dtype) for dtype in dtypes]
+        numels = [math.prod(shape) for shape in shapes]
+        regions = packed_regions(numels, resolved_dtypes)
+        offset, size = regions[-1]
+        packed = torch.empty((offset + size) // 2, dtype=torch.int16, device=device)
+        self._next_tag += 1
+        self._backend.recv([packed], self._src_slice_rank, self._next_tag).wait()
+        # wait() returns once the buffer is announced, not once bytes land; read 1 element to fence.
+        packed[:1].cpu()
+        key = bucket_names_key(self._src_slice_rank, self._slice_rank, self._next_tag)
+        own_names = json.loads(self._store.get(key))
+        self._store.delete_key(key)
+        assert len(own_names) == len(shapes), (len(own_names), len(shapes))
+        return SharedSliceBucket(
+            (
+                name,
+                packed[reg_offset // 2 : (reg_offset + numel * dtype.itemsize) // 2]
+                .view(dtype)
+                .view(shape),
+            )
+            for name, dtype, shape, numel, (reg_offset, _) in zip(
+                own_names, resolved_dtypes, shapes, numels, regions, strict=True
+            )
+        )
+
+
+def receiver(tp_rank: int) -> SharedSliceReceiver:
+    """Return a receiver bound to the trainer slice rank posted for this rank, else ``tp_rank``."""
+    assert _membership is not None, f"{ENGINE_ENV_VAR} is unset or the slice was not joined"
+    key = source_rank_key(_membership.slice_rank)
+    src_slice_rank = int(_membership.store.get(key)) if _membership.store.check([key]) else tp_rank
+    return SharedSliceReceiver(
+        _membership.backend,
+        _membership.store,
+        src_slice_rank=src_slice_rank,
+        slice_rank=_membership.slice_rank,
+    )
