@@ -127,3 +127,72 @@ def test_relay_gated_on_rollout_host_count():
         assert coord.can_relay_full(["c0", "c1"]) is False
         coord.endpoints["c2"] = [_ep("10.0.0.3", 1000)]
         assert coord.can_relay_full(["c0", "c1", "c2"]) is True
+
+
+def _registering_dispatch(coordinator_ref, reload_mode_of):
+    def dispatch(handler, payloads):
+        if handler == "tpu_delta.init_receiver":
+            for cell, request in payloads.items():
+                body = {
+                    "stream_id": request["stream_id"],
+                    "job_name": request["job_name"],
+                    "data_addr": "127.0.0.1:9000",
+                    "tp_rank": 0,
+                    "ep_rank": 0,
+                    "tp_size": 1,
+                    "ep_size": 1,
+                    "stream_install": True,
+                }
+                if reload_mode_of(cell) is not None:
+                    body["reload_mode"] = reload_mode_of(cell)
+                coordinator_ref[0].registrar.record(body)
+        return list(payloads)
+
+    return dispatch
+
+
+def test_quantized_cells_require_layered_receivers():
+    modes = {"bf16": None, "fp8": None}
+    holder = []
+    with pytest.raises(ValueError, match="must be engine cells"):
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"bf16": 1},
+            dispatch=lambda handler, payloads: list(payloads),
+            timeout_s=1,
+            registration_timeout_s=1,
+            quantized_cells={"fp8"},
+        )
+    with closing(
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"bf16": 1, "fp8": 1},
+            dispatch=_registering_dispatch(holder, modes.get),
+            timeout_s=1,
+            registration_timeout_s=1,
+            quantized_cells={"fp8"},
+        )
+    ) as coordinator:
+        holder.append(coordinator)
+        manifest = {"weight_shapes": {"w": [2]}, "weight_dtypes": {"w": "bfloat16"}}
+        # an old receiver registers no mode and installs directly: refused on the quantized cell only
+        with pytest.raises(ValueError, match=r"\['fp8'\].*reload_mode='layered'"):
+            coordinator.prepare(**manifest)
+        modes["fp8"] = "direct"
+        with pytest.raises(ValueError, match=r"\['fp8'\].*reload_mode='layered'"):
+            coordinator.prepare(**manifest)
+        modes["fp8"] = "tiled"
+        with pytest.raises(ValueError, match="'reload_mode' must be one of"):
+            coordinator.prepare(**manifest)
+        modes["fp8"] = "layered"
+        plan = coordinator.prepare(**manifest)
+        assert [ep["reload_mode"] for ep in plan.endpoints["fp8"]] == ["layered"]
+        assert [ep["reload_mode"] for ep in plan.endpoints["bf16"]] == ["direct"]
+        coordinator.install(plan)
+        coordinator.commit(plan)
+        # a BF16 engine may reload layer by layer as well
+        coordinator.reset()
+        modes["bf16"] = "layered"
+        coordinator.install(coordinator.prepare(**manifest))
