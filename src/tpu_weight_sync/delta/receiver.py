@@ -547,6 +547,12 @@ class Receiver:
             raise ValueError(  # noqa: TRY004 - Preserve the protocol validation error type.
                 f"pretiled_experts must be a bool, got {pretiled_experts!r}"
             )
+        if pretiled_experts and reload_mode == RELOAD_MODE_LAYERED:
+            # Checked before the pretiled branch below paces the DMA engine or arms any buffer.
+            raise ValueError(
+                f"pretiled_experts=True cannot be combined with reload_mode={RELOAD_MODE_LAYERED!r}: "
+                "the layered install loads every tensor of a restored unit through the model loader"
+            )
         self._pretiled_experts = pretiled_experts
         self._reload_mode = reload_mode
         self._expert_layout = (

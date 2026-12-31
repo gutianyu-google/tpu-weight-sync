@@ -239,6 +239,30 @@ def switch(monkeypatch):
 
 
 @pytest.fixture
+def applied_hooks(switch):
+    """The layered-reload loader hooks registered and applied, as ``load_plugins`` leaves them on an engine;
+    ``HookRegistry`` and ``DefaultModelLoader`` are restored afterwards."""
+    saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
+    saved_patched = set(HookRegistry._patched)
+    saved = {
+        name: loader_module.DefaultModelLoader.__dict__[name]
+        for name in ("restore_weights_before_loading", "postprocess_weights")
+    }
+    try:
+        HookRegistry.reset()
+        layered_reload.register_hooks()
+        HookRegistry.apply_hooks()
+        yield
+    finally:
+        HookRegistry._hooks.clear()
+        HookRegistry._hooks.update(saved_hooks)
+        HookRegistry._patched.clear()
+        HookRegistry._patched.update(saved_patched)
+        for name, value in saved.items():
+            setattr(loader_module.DefaultModelLoader, name, value)
+
+
+@pytest.fixture
 def engine(switch):
     engine = Engine(ToyModel().quantize_all())
     yield engine
@@ -325,9 +349,12 @@ def test_restored_weight_that_no_tensor_writes_fails_the_reload_and_is_repaired_
         engine.close()
 
 
-def test_install_without_an_open_reload_is_refused(engine):
+def test_install_without_an_open_reload_is_refused(engine, monkeypatch):
+    """The receiver registered a layered reload at init, so install takes the layered path whatever the
+    environment says now; without an open reload (no begin_weight_update) it refuses."""
     engine.stage(version=1, values=weights(seed=2))
-    with pytest.raises(RuntimeError, match="opened no layered reload"):
+    monkeypatch.delenv(layered_reload.LAYERED_RELOAD_ENV, raising=False)
+    with pytest.raises(RuntimeError, match="reload_mode='layered'.*opened no layered reload"):
         delta_handlers.install(
             context=engine.context, payload={"target_version": 1, "stream_id": engine.stream}
         )
@@ -377,7 +404,15 @@ def test_switch_off_keeps_the_core_session_and_refuses_quantized_engines(monkeyp
         delta_handlers.init_receiver(context=_context(quantization), payload=_init_payload())
 
 
-def test_switch_on_accepts_fp8_only_and_refuses_tpu_sync_and_pretiled(switch, monkeypatch):
+def test_switch_on_requires_the_applied_loader_hooks(switch):
+    """Without the hooks begin_weight_update would restore the whole model before any install."""
+    parallel, execution = _platform_patches(delta_handlers)
+    assert not layered_reload.hooks_active()
+    with parallel, execution, pytest.raises(RuntimeError, match="loader hooks"):
+        delta_handlers.init_receiver(context=_context("fp8"), payload=_init_payload())
+
+
+def test_switch_on_accepts_fp8_only_and_refuses_tpu_sync_and_pretiled(applied_hooks, monkeypatch):
     parallel, execution = _platform_patches(delta_handlers)
     with parallel, execution, pytest.raises(ValueError, match="unquantized BF16"):
         delta_handlers.init_receiver(context=_context("awq"), payload=_init_payload())

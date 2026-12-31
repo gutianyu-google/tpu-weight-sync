@@ -406,6 +406,30 @@ def test_install_mode_must_match_the_registered_reload_mode():
         rx.shutdown()
 
 
+def test_a_layered_receiver_refuses_pretiled_experts_before_pacing_the_dma(monkeypatch):
+    """The layered install loads units through the model loader, so pretiled experts have no path; the
+    refusal comes before the pretiled branch would pace the DMA engine or inspect the targets."""
+    raw_transfer = Mock()
+    monkeypatch.setattr("tpu_weight_sync.delta.receiver._get_raw_transfer", raw_transfer)
+    stream = uuid.uuid4().hex
+    with pytest.raises(
+        ValueError, match="pretiled_experts=True cannot be combined with reload_mode='layered'"
+    ):
+        Receiver(
+            device=torch.device("cpu"),
+            specs={"model.layers.0.a": ReceiveSpec("model.layers.0.a", [4], [4], torch.bfloat16)},
+            controller_address="127.0.0.1:1",
+            job_name="test",
+            stream_id=stream,
+            bind_ip="127.0.0.1",
+            register_with_controller=False,
+            register_endpoint=Mock(),
+            pretiled_experts=True,
+            reload_mode="layered",
+        )
+    raw_transfer.assert_not_called()
+
+
 def test_raw_h2d_is_inert_for_a_layered_receiver(monkeypatch):
     """A layered install reads the plain mirror, so TPU_DELTA_RAW_H2D=3 must arm no batch-transfer or
     workspace path and allocate no raw mirror; the same receiver registered direct would read the value."""

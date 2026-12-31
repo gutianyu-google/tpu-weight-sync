@@ -471,12 +471,14 @@ def install(
         target_version = payload["target_version"]
         stream_id = payload["stream_id"]
         receiver.validate_install(stream_id=stream_id, target_version=target_version)
-        if layered_reload_enabled():
-            # begin_weight_update skipped the global restore, so the units are restored here.
+        if receiver.reload_mode == RELOAD_MODE_LAYERED:
+            # The mode the receiver registered at init_receiver decides, not the environment at install
+            # time. begin_weight_update skipped the global restore, so the units are restored here.
             unit_installer = open_reload(runner.model)
             if unit_installer is None:
                 raise RuntimeError(
-                    f"{LAYERED_RELOAD_ENV}=1 but begin_weight_update opened no layered reload on this engine"
+                    f"the receiver registered reload_mode={RELOAD_MODE_LAYERED!r} ({LAYERED_RELOAD_ENV}=1) "
+                    "but begin_weight_update opened no layered reload on this engine"
                 )
             unit_installer.driven = True
     except Exception as exc:  # noqa: BLE001 - agreed across TP before entering receiver.install()
