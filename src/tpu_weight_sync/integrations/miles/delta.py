@@ -64,6 +64,7 @@ from tpu_weight_sync.delta.sender import (
     _SliceKey,
 )
 from tpu_weight_sync.integrations.miles._common import call_plugin_engines
+from tpu_weight_sync.integrations.miles.engine_info import check_engine_dtypes
 from tpu_weight_sync.raiden.manifest import LocalWeight, fsdp_shard_block, has_oversized_base
 
 logger = logging.getLogger(__name__)
@@ -357,6 +358,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._selector = "all"
         self._current_weight_version = 0
         self._engine_tp_sizes: dict[str, int] = {}
+        self._quantized_cells: set[str] = set()  # engines serving FP8 weights; rank 0 learns them at connect
 
         self._manifest_cache = ManifestCache()
         self._sender: Sender | None = None
@@ -551,10 +553,8 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             "tpu-delta weight transfer does not support pipeline parallelism yet."
         )
         assert not args.enable_mtp_training, "tpu-delta weight transfer does not support MTP yet."
-        if args.titan_fp8_recipe is not None:
-            raise ValueError(
-                "tpu-delta supports BF16-to-BF16 weight sync only; disable --titan-fp8-recipe or use tpu-sync"
-            )
+        # No check on --titan-fp8-recipe: it keeps BF16 parameters and runs W8A8 FP8 GEMMs, so the wire stays
+        # BF16; connect requires FP8 engines for it, and their receivers register a layered reload.
         if args.tpu_sync_return_after_d2h:
             assert not args.log_inference_engine_weight_checksums, (
                 "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
@@ -634,8 +634,11 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._init_pretiled_experts()
         self._init_raw_d2h()
         with agree_on_failure_context(context="[tpu-delta] check engine dtype"):
+            self._quantized_cells = set()
             if dist.get_rank() == 0:
-                _assert_engines_serve_bf16(self.cell_updaters_of_cell_id)
+                self._quantized_cells = check_engine_dtypes(
+                    self.cell_updaters_of_cell_id, require_fp8=self.args.backend.titan_fp8_recipe is not None
+                )
 
     def _init_pretiled_experts(self) -> None:
         if not _env_flag("TPU_DELTA_PRETILED_EXPERTS"):
@@ -1969,6 +1972,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 registration_timeout_s=self._registration_timeout_s,
                 expert_layout=self._expert_layout,
                 trainer_host_count=trainer_host_count,
+                quantized_cells=self._quantized_cells,
             )
         return self._coordinator.prepare(
             weight_shapes=weight_shapes,
@@ -2036,21 +2040,3 @@ def _format_prof_summary(p: dict[str, float]) -> str:
         f"ad={p['adler_s']:.3f}s "
         f"u/f/d={int(p['n_unchanged'])}/{int(p['n_full_raw'])}/{int(p['n_delta'])}"
     )
-
-
-def _assert_engines_serve_bf16(cell_updaters_of_cell_id: dict) -> None:
-    for cell_id, updater in cell_updaters_of_cell_id.items():
-        server_info = updater.submit_client_call("get_server_info").result()
-        if server_info is None:
-            raise RuntimeError(f"tpu-delta could not read get_server_info() from cell {cell_id}")
-        quantization = server_info.get("quantization")
-        if quantization is not None:
-            raise ValueError(
-                f"tpu-delta requires unquantized BF16 rollout engines, but cell {cell_id} serves "
-                f"--quantization {quantization!r}"
-            )
-        dtype = server_info.get("dtype")
-        if dtype not in (None, "auto", "bfloat16", "bf16", "torch.bfloat16"):
-            raise ValueError(
-                f"tpu-delta requires a BF16 rollout model, but cell {cell_id} serves --dtype {dtype!r}"
-            )

@@ -19,6 +19,7 @@ from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.timer import timer
 
 from tpu_weight_sync.ici import shared_slice
+from tpu_weight_sync.integrations.miles.engine_info import FP8_RECIPE_REASON, require_fp8_engines
 
 
 class UpdateWeightIci(WeightTransferProtocol):
@@ -134,7 +135,7 @@ class UpdateWeightIci(WeightTransferProtocol):
         if dist.get_rank() == 0:
             shared_slice.post_sources(source_of)
             if self.args.backend.titan_fp8_recipe is not None:
-                _assert_engines_serve_fp8(self.cell_updaters_of_cell_id)
+                require_fp8_engines(self.cell_updaters_of_cell_id, reason=FP8_RECIPE_REASON)
             futures = [
                 updater.submit_client_call(
                     "init_weights_update_group",
@@ -213,14 +214,3 @@ class UpdateWeightIci(WeightTransferProtocol):
             raise RuntimeError("the engine failed to load an ICI weight bucket (see trainer rank 0)")
         if not status[1].item():
             raise RuntimeError("another trainer rank failed to pack an ICI weight bucket")
-
-
-def _assert_engines_serve_fp8(cell_updaters_of_cell_id: dict) -> None:
-    for cell_id, updater in cell_updaters_of_cell_id.items():
-        server_info = updater.submit_client_call("get_server_info").result()
-        quantization = None if server_info is None else server_info.get("quantization")
-        if quantization != "fp8":
-            raise ValueError(
-                f"--titan-fp8-recipe trains with W8A8 FP8 linears, but rollout engine {cell_id} serves "
-                f"--quantization {quantization}; launch it with --quantization fp8 --tpu-fp8-runtime channelwise"
-            )

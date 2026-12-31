@@ -127,3 +127,112 @@ def test_relay_gated_on_rollout_host_count():
         assert coord.can_relay_full(["c0", "c1"]) is False
         coord.endpoints["c2"] = [_ep("10.0.0.3", 1000)]
         assert coord.can_relay_full(["c0", "c1", "c2"]) is True
+
+
+# A receiver predating the field registers without it; the coordinator reads that as a direct install.
+_OMIT = "omit"
+
+
+def _registering_dispatch(coordinator_ref, lane_modes):
+    """Register one lane per entry of ``lane_modes[cell]`` with that entry's ``reload_mode``."""
+
+    def dispatch(handler, payloads):
+        if handler == "tpu_delta.init_receiver":
+            for cell, request in payloads.items():
+                for tp_rank, reload_mode in enumerate(lane_modes[cell]):
+                    body = {
+                        "stream_id": request["stream_id"],
+                        "job_name": request["job_name"],
+                        "data_addr": f"127.0.0.1:{9000 + tp_rank}",
+                        "tp_rank": tp_rank,
+                        "ep_rank": 0,
+                        "tp_size": len(lane_modes[cell]),
+                        "ep_size": 1,
+                        "stream_install": True,
+                    }
+                    if reload_mode is not _OMIT:
+                        body["reload_mode"] = reload_mode
+                    coordinator_ref[0].registrar.record(body)
+        return list(payloads)
+
+    return dispatch
+
+
+def test_quantized_cells_require_layered_receivers():
+    modes = {"bf16": [_OMIT], "fp8": [_OMIT]}
+    holder = []
+    with pytest.raises(ValueError, match="must be engine cells"):
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"bf16": 1},
+            dispatch=lambda handler, payloads: list(payloads),
+            timeout_s=1,
+            registration_timeout_s=1,
+            quantized_cells={"fp8"},
+        )
+    with closing(
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"bf16": 1, "fp8": 1},
+            dispatch=_registering_dispatch(holder, modes),
+            timeout_s=1,
+            registration_timeout_s=1,
+            quantized_cells={"fp8"},
+        )
+    ) as coordinator:
+        holder.append(coordinator)
+        manifest = {"weight_shapes": {"w": [2]}, "weight_dtypes": {"w": "bfloat16"}}
+        # an old receiver registers no mode and installs directly: refused on the quantized cell only
+        with pytest.raises(ValueError, match=r"\['fp8'\].*reload_mode='layered'"):
+            coordinator.prepare(**manifest)
+        modes["fp8"] = ["direct"]
+        with pytest.raises(ValueError, match=r"\['fp8'\].*reload_mode='layered'"):
+            coordinator.prepare(**manifest)
+        for invalid in ("tiled", None):
+            modes["fp8"] = [invalid]
+            with pytest.raises(ValueError, match="'reload_mode' must be one of"):
+                coordinator.prepare(**manifest)
+        modes["fp8"] = ["layered"]
+        plan = coordinator.prepare(**manifest)
+        assert [ep["reload_mode"] for ep in plan.endpoints["fp8"]] == ["layered"]
+        assert [ep["reload_mode"] for ep in plan.endpoints["bf16"]] == ["direct"]
+        coordinator.install(plan)
+        coordinator.commit(plan)
+        # a BF16 engine may reload layer by layer as well
+        coordinator.reset()
+        modes["bf16"] = ["layered"]
+        coordinator.install(coordinator.prepare(**manifest))
+
+
+def test_the_tp_lanes_of_a_cell_must_register_one_reload_mode():
+    """Two lanes install one model; a lane that restores layers next to a lane that writes in place would
+    leave the model half BF16, so the disagreement is refused for BF16 and quantized cells alike."""
+    modes = {"bf16": ["direct", "layered"], "fp8": ["layered", "layered"]}
+    holder = []
+    with closing(
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"bf16": 2, "fp8": 2},
+            dispatch=_registering_dispatch(holder, modes),
+            timeout_s=1,
+            registration_timeout_s=1,
+            quantized_cells={"fp8"},
+        )
+    ) as coordinator:
+        holder.append(coordinator)
+        manifest = {"weight_shapes": {"w": [2]}, "weight_dtypes": {"w": "bfloat16"}}
+        with pytest.raises(ValueError, match=r"one reload_mode, got \{'bf16': \['direct', 'layered'\]\}"):
+            coordinator.prepare(**manifest)
+        modes["bf16"] = [_OMIT, "direct"]  # the omitted field means direct: the lanes agree
+        modes["fp8"] = ["layered", "direct"]
+        with pytest.raises(ValueError, match=r"one reload_mode, got \{'fp8': \['direct', 'layered'\]\}"):
+            coordinator.prepare(**manifest)
+        modes["fp8"] = ["layered", "layered"]
+        plan = coordinator.prepare(**manifest)
+        assert [ep["reload_mode"] for ep in plan.endpoints["bf16"]] == ["direct", "direct"]
+        assert [ep["reload_mode"] for ep in plan.endpoints["fp8"]] == ["layered", "layered"]
+        coordinator.install(plan)
+        coordinator.commit(plan)

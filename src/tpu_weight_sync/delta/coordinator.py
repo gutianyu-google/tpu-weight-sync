@@ -16,12 +16,13 @@ import urllib.request
 import uuid
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from tpu_weight_sync.contracts import RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED, RELOAD_MODES
 from tpu_weight_sync.delta._compat import FULL_BASE_VERSION
 
 logger = logging.getLogger(__name__)
@@ -249,6 +250,12 @@ class _RegistrationServer:
                 f"[tpu-delta] registration field 'expert_layout' must be one of {_VALID_EXPERT_LAYOUTS}, "
                 f"got {expert_layout!r}"
             )
+        reload_mode = body.get("reload_mode", RELOAD_MODE_DIRECT)
+        if not isinstance(reload_mode, str) or reload_mode not in RELOAD_MODES:
+            raise ValueError(
+                f"[tpu-delta] registration field 'reload_mode' must be one of {sorted(RELOAD_MODES)}, "
+                f"got {reload_mode!r}"
+            )
         if tp_rank >= tp_size:
             raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
         if ep_rank >= ep_size:
@@ -275,6 +282,7 @@ class _RegistrationServer:
             "stream_install": body.get("stream_install") is True,
             "expert_layout": expert_layout,
             "checksum_algos": checksum_algos,
+            "reload_mode": reload_mode,
         }
         with self._lock:
             existing = self._endpoints[job_name].get(tp_rank)
@@ -428,6 +436,33 @@ class _RegistrationServer:
             logger.debug("Failed to close delta registrar", exc_info=True)
 
 
+def _validate_reload_modes(
+    quantized_cells: Collection[str], endpoints: Mapping[str, Sequence[dict[str, Any]]]
+) -> None:
+    """Refuse a receiver that would write BF16 bytes into quantized parameters.
+
+    The lanes of one cell install the same model, so they must have registered one ``reload_mode``. Every lane
+    of a quantized cell must have registered ``reload_mode="layered"``. A BF16 cell may use either mode.
+    """
+    mixed = {
+        cell: sorted({ep["reload_mode"] for ep in eps})
+        for cell, eps in endpoints.items()
+        if len({ep["reload_mode"] for ep in eps}) > 1
+    }
+    if mixed:
+        raise ValueError(f"[tpu-delta] the TP lanes of a cell must register one reload_mode, got {mixed}")
+    direct = sorted(
+        cell
+        for cell in quantized_cells
+        if cell in endpoints and any(ep["reload_mode"] != RELOAD_MODE_LAYERED for ep in endpoints[cell])
+    )
+    if direct:
+        raise ValueError(
+            f"[tpu-delta] cells {direct} serve quantized weights, but their receivers install the BF16 delta "
+            f"directly; a quantized engine must register reload_mode={RELOAD_MODE_LAYERED!r}"
+        )
+
+
 def _validate_endpoint_modes(expert_layout: str, endpoints: Sequence[dict[str, Any]]) -> None:
     ep_sizes = {int(ep["ep_size"]) for ep in endpoints}
     if len(ep_sizes) > 1:
@@ -518,6 +553,7 @@ class Coordinator:
         expert_layout: str = _EXPERT_LAYOUT_ROW_MAJOR,
         allow_partial_prepare: bool = False,
         trainer_host_count: int | None = None,
+        quantized_cells: Collection[str] = (),
     ) -> None:
         if world_size < 1 or not engine_tp_sizes or any(size < 1 for size in engine_tp_sizes.values()):
             raise ValueError("expected at least one trainer and a positive TP size per engine")
@@ -525,6 +561,8 @@ class Coordinator:
             raise ValueError(f"unsupported expert layout {expert_layout!r}")
         if trainer_host_count is not None and trainer_host_count < 1:
             raise ValueError(f"trainer_host_count must be positive, got {trainer_host_count!r}")
+        if not set(quantized_cells) <= engine_tp_sizes.keys():
+            raise ValueError(f"quantized cells {sorted(quantized_cells)} must be engine cells")
         self.bind_ip = bind_ip
         self.world_size = world_size
         self._engine_tp_sizes = dict(engine_tp_sizes)
@@ -534,6 +572,7 @@ class Coordinator:
         self.timeout_s = timeout_s
         self._registration_timeout_s = registration_timeout_s
         self._expert_layout = expert_layout
+        self._quantized_cells = frozenset(quantized_cells)
         self.registrar: _RegistrationServer | None = None
         self.endpoints: dict[str, list[dict[str, Any]]] = {}
         self._manifest: dict[str, tuple[tuple[int, ...], str]] = {}
@@ -634,6 +673,7 @@ class Coordinator:
                 _validate_endpoint_modes(
                     self._expert_layout, [ep for eps in self.endpoints.values() for ep in eps]
                 )
+                _validate_reload_modes(self._quantized_cells, self.endpoints)
                 if any(not ep["stream_install"] for eps in registered.values() for ep in eps):
                     raise RuntimeError("receiver lacks stream-bound install support; upgrade all peers")
                 cells = alive
