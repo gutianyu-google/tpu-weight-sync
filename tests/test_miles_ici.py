@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,8 +19,10 @@ from tpu_weight_sync.integrations.miles.ici import UpdateWeightIci  # noqa: E402
 
 _SHARD_GROUP = "trainer's expert shard group"
 _WIDE_GROUP = "experts divisible by"
-_NO_PP = "pipeline-model-parallel-size 1"
+_NO_PP = "--pipeline-model-parallel-size 1, got 2: miles' local-experts export"
 _ONE_SIZE = "engines of one size k"
+_RANK_0_REFUSED = "trainer rank 0 refused the rollout engines"
+_NO_GLOO = "tpu_weight_sync.integrations.miles.ici.get_gloo_group"
 
 
 class _Store:
@@ -57,6 +60,31 @@ class _Engine:
         return {"success": True}
 
 
+class _FakeGloo:
+    """``dist.all_reduce`` over threads standing in for the trainer ranks: MIN across them, in place.
+
+    Each barrier's action runs once all ranks arrived, before any is released, so the reduced value is ready
+    when a rank reads it and the inputs are cleared before a rank can start the next collective.
+    """
+
+    def __init__(self, world_size: int, *, timeout: float = 10.0) -> None:
+        self._values: list[torch.Tensor] = []
+        self._result: torch.Tensor | None = None
+        self._lock = threading.Lock()
+        self._gather = threading.Barrier(world_size, action=self._reduce, timeout=timeout)
+        self._release = threading.Barrier(world_size, action=self._values.clear, timeout=timeout)
+
+    def _reduce(self) -> None:
+        self._result = torch.stack(self._values).min(dim=0).values
+
+    def all_reduce(self, tensor: torch.Tensor, op=None, group=None) -> None:
+        with self._lock:
+            self._values.append(tensor.clone())
+        self._gather.wait()
+        tensor.copy_(self._result)
+        self._release.wait()
+
+
 @pytest.fixture
 def membership():
     membership = shared_slice._Membership(backend=_Backend(), store=_Store(), slice_rank=0)
@@ -73,6 +101,47 @@ def _checkpoint(tmp_path, *, num_experts: int) -> str:
     return str(tmp_path)
 
 
+def _trainer_args(
+    hf_checkpoint: str,
+    *,
+    rollout_num_gpus_per_engine: int,
+    dp_replicate_size: int = 1,
+    pipeline_size: int = 1,
+) -> Namespace:
+    """The trainer-side args ``connect`` reads."""
+    return Namespace(
+        hf_checkpoint=hf_checkpoint,
+        update_weight_engine_request_timeout=10,
+        rollout_num_gpus_per_engine=rollout_num_gpus_per_engine,
+        ft_components=(),
+        backend=SimpleNamespace(
+            titan_fp8_recipe=None,
+            dp_replicate_size=dp_replicate_size,
+            pipeline_model_parallel_size=pipeline_size,
+        ),
+    )
+
+
+def _engines_on_a_slice(
+    trainer_size: int,
+    engine_gpu_counts: tuple[int, ...],
+    engine_gpu_offsets: tuple[int, ...] | None,
+    reported_ep_sizes: tuple[int | None, ...] | None,
+) -> tuple[list[_Engine], list[int], list[str], shared_slice.SharedSlice]:
+    """Engines of the given sizes laid out after the trainer, on a slice that fits them."""
+    if engine_gpu_offsets is None:
+        engine_gpu_offsets = tuple(sum(engine_gpu_counts[:index]) for index in range(len(engine_gpu_counts)))
+    if reported_ep_sizes is None:
+        reported_ep_sizes = (None,) * len(engine_gpu_counts)
+    slice_size = trainer_size + max(
+        offset + count for offset, count in zip(engine_gpu_offsets, engine_gpu_counts)
+    )
+    shared = shared_slice.SharedSlice(0, slice_size, "localhost", 29600)
+    engines = [_Engine(ep_size) for ep_size in reported_ep_sizes]
+    cell_ids = [f"cell-{index}" for index in range(len(engine_gpu_counts))]
+    return engines, list(engine_gpu_offsets), cell_ids, shared
+
+
 def _connected_protocol(
     hf_checkpoint: str,
     *,
@@ -86,39 +155,28 @@ def _connected_protocol(
 ) -> tuple[UpdateWeightIci, dict[int, int]]:
     """Connect rank 0 of ``trainer_size`` to engines laid out after it on a slice that fits them.
 
-    Returns the protocol and the pairing it posted (engine slice rank -> trainer slice rank).
+    Returns the protocol and the pairing it posted (engine slice rank -> trainer slice rank). The one rank
+    stands alone, so the status all-reduce of ``connect`` is a no-op here (``_FakeGloo`` joins ranks).
     """
     protocol = UpdateWeightIci(
-        Namespace(
-            hf_checkpoint=hf_checkpoint,
-            update_weight_engine_request_timeout=10,
+        _trainer_args(
+            hf_checkpoint,
             rollout_num_gpus_per_engine=rollout_num_gpus_per_engine or engine_gpu_counts[0],
-            ft_components=(),
-            backend=SimpleNamespace(
-                titan_fp8_recipe=None,
-                dp_replicate_size=dp_replicate_size,
-                pipeline_model_parallel_size=pipeline_size,
-            ),
+            dp_replicate_size=dp_replicate_size,
+            pipeline_size=pipeline_size,
         )
     )
-    if engine_gpu_offsets is None:
-        engine_gpu_offsets = tuple(sum(engine_gpu_counts[:index]) for index in range(len(engine_gpu_counts)))
-    if reported_ep_sizes is None:
-        reported_ep_sizes = (None,) * len(engine_gpu_counts)
-    slice_size = trainer_size + max(
-        offset + count for offset, count in zip(engine_gpu_offsets, engine_gpu_counts)
+    engines, offsets, cell_ids, shared = _engines_on_a_slice(
+        trainer_size, engine_gpu_counts, engine_gpu_offsets, reported_ep_sizes
     )
-    shared = shared_slice.SharedSlice(0, slice_size, "localhost", 29600)
-    engines = [_Engine(ep_size) for ep_size in reported_ep_sizes]
-    cell_ids = [f"cell-{index}" for index in range(len(engine_gpu_counts))]
     with (
         patch.object(shared_slice, "spec", return_value=shared),
         patch("torch.distributed.get_world_size", return_value=trainer_size),
         patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.all_reduce"),
+        patch(_NO_GLOO, return_value=None),
     ):
-        protocol.connect(
-            engines, list(engine_gpu_counts), list(engine_gpu_offsets), cell_ids, None, None, "all"
-        )
+        protocol.connect(engines, list(engine_gpu_counts), offsets, cell_ids, None, None, "all")
     store = shared_slice._membership.store
     posted = {
         int(key.split(":")[1]): int(value)
@@ -184,6 +242,55 @@ def test_moe_engines_must_run_the_expert_parallel_size_the_trainer_sends(
         _connected_protocol(checkpoint, **connect)
 
 
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "refused"])
+def test_rank_0s_engine_check_reaches_every_trainer_rank(membership, tmp_path, accepted):
+    """Rank 0 alone reads the engines; miles barriers all ranks right after connect, so its refusal must reach
+    them (status all-reduce over gloo) or ranks 1.. hang there. Four threads stand in for four trainer ranks
+    behind two EP2 engines, one of which reports ep_size 4 in the refused case."""
+    trainer_size = 4
+    engine_gpu_counts = (2, 2)
+    checkpoint = _checkpoint(tmp_path, num_experts=8)
+    engines, offsets, cell_ids, shared = _engines_on_a_slice(
+        trainer_size, engine_gpu_counts, None, (2, 2) if accepted else (2, 4)
+    )
+    gloo = _FakeGloo(trainer_size)
+    rank_of_thread = threading.local()
+    outcomes: dict[int, BaseException | None] = {}
+
+    def connect(rank: int) -> None:
+        rank_of_thread.rank = rank
+        protocol = UpdateWeightIci(_trainer_args(checkpoint, rollout_num_gpus_per_engine=2))
+        try:
+            protocol.connect(engines, list(engine_gpu_counts), offsets, cell_ids, None, None, "all")
+        except BaseException as error:  # noqa: BLE001 - asserted below, per rank
+            outcomes[rank] = error
+        else:
+            outcomes[rank] = None
+
+    threads = [threading.Thread(target=connect, args=(rank,), daemon=True) for rank in range(trainer_size)]
+    with (
+        patch.object(shared_slice, "spec", return_value=shared),
+        patch("torch.distributed.get_world_size", return_value=trainer_size),
+        patch("torch.distributed.get_rank", side_effect=lambda: rank_of_thread.rank),
+        patch("torch.distributed.all_reduce", side_effect=gloo.all_reduce),
+        patch(_NO_GLOO, return_value=None),
+    ):
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+    assert not any(thread.is_alive() for thread in threads), "a trainer rank hung in connect"
+    assert sorted(outcomes) == list(range(trainer_size))
+    if accepted:
+        assert all(error is None for error in outcomes.values())
+        return
+    assert isinstance(outcomes[0], ValueError)
+    assert "rollout engine cell-1 reports ep_size 4" in str(outcomes[0])
+    for rank in range(1, trainer_size):
+        assert isinstance(outcomes[rank], RuntimeError), outcomes[rank]
+        assert _RANK_0_REFUSED in str(outcomes[rank])
+
+
 def test_engines_are_paired_in_slice_order_so_every_trainer_rank_feeds_one_device(membership, tmp_path):
     """Two EP2 engines with a gap between them still take trainer ranks 0-3 one each (positional pairing);
     EP rank j of each engine hears from a trainer rank i with i % 2 == j."""
@@ -235,21 +342,21 @@ def test_a_moe_engine_under_hsdp_divides_a_shard_group(
 
 
 @pytest.mark.parametrize(
-    ("pipeline_size", "engine_gpu_counts", "accepted"),
-    [(2, (4, 4), True), (2, (8,), False), (1, (8,), True)],
-    ids=["pp2-EP4", "pp2-EP8", "pp1-EP8"],
+    ("pipeline_size", "engine_gpu_counts", "num_experts", "accepted"),
+    [(2, (4, 4), 8, False), (2, (8,), 8, False), (1, (8,), 8, True), (2, (4, 4), 0, True)],
+    ids=["pp2-EP4", "pp2-EP8", "pp1-EP8", "pp2-dense"],
 )
-def test_a_pipeline_stage_is_its_own_shard_group(
-    membership, tmp_path, pipeline_size, engine_gpu_counts, accepted
+def test_a_moe_model_takes_no_pipeline_stages(
+    membership, tmp_path, pipeline_size, engine_gpu_counts, num_experts, accepted
 ):
-    """With 8 trainer ranks in two pipeline stages each stage's 4 ranks hold every expert once, so an EP4 engine
-    is one shard group and an EP8 engine would pair EP ranks 4-7 with the other stage's shards."""
+    """miles' local-experts export yields only each pipeline stage's own layers, so a MoE model over ICI is
+    refused with pipeline stages whatever the engine size; a dense model gathers its stages and is free."""
     connect = dict(trainer_size=8, engine_gpu_counts=engine_gpu_counts, pipeline_size=pipeline_size)
-    checkpoint = _checkpoint(tmp_path, num_experts=8)
+    checkpoint = _checkpoint(tmp_path, num_experts=num_experts)
     if accepted:
         _connected_protocol(checkpoint, **connect)
         return
-    with pytest.raises(ValueError, match="--pipeline-model-parallel-size 2 = 4"):
+    with pytest.raises(ValueError, match=_NO_PP):
         _connected_protocol(checkpoint, **connect)
 
 
@@ -300,24 +407,24 @@ def _startup_args(
         (8, 8, 2, 8, 1, _SHARD_GROUP),
         (8, 2, 2, 8, 1, None),
         (6, 4, 1, 8, 1, _SHARD_GROUP),
-        # a group wider than the engine needs the experts split evenly over it, and no PP
+        # a group wider than the engine needs the experts split evenly over it
         (8, 2, 1, 12, 1, _WIDE_GROUP),
-        (8, 2, 1, 8, 2, _NO_PP),
         # the engine is the shard group: the export still needs an even expert split over it
         (8, 8, 1, 12, 1, _WIDE_GROUP),
         (8, 8, 1, 16, 1, None),
-        # each pipeline stage's ranks are one shard group: 8 ranks in 2 stages feed EP4 engines, not EP8
-        (8, 4, 1, 8, 2, None),
-        (8, 8, 1, 8, 2, _SHARD_GROUP),
+        # pipeline stages are refused for every MoE layout: the export yields only a stage's own layers
+        (8, 2, 1, 8, 2, _NO_PP),
+        (8, 4, 1, 8, 2, _NO_PP),
+        (8, 8, 1, 8, 2, _NO_PP),
     ],
 )
 def test_startup_refuses_engines_that_do_not_divide_the_expert_shard_group(
     tmp_path, monkeypatch, trainer_ranks, engine_devices, dp_replicate, num_experts, pp, refusal
 ):
     """Engine EP rank j's experts come from the trainer's expert shard group (all trainer ranks, or one replica's
-    dp_shard ranks under HSDP, or one pipeline stage's), so an engine must be that group or a whole fraction of
-    it; any other size would leave experts stale. A wider group is refused at startup when the export would
-    refuse it only at the first sync, and the message names the value that failed."""
+    dp_shard ranks under HSDP), so an engine must be that group or a whole fraction of it; any other size would
+    leave experts stale. A wider group is refused at startup when the export would refuse it only at the first
+    sync, a MoE model with pipeline stages is refused outright, and the message names the value that failed."""
     monkeypatch.setenv(shared_slice.TRAINER_ENV_VAR, f"0,{trainer_ranks + engine_devices},localhost:29600")
     args = _startup_args(
         _checkpoint(tmp_path, num_experts=num_experts),
@@ -329,7 +436,7 @@ def test_startup_refuses_engines_that_do_not_divide_the_expert_shard_group(
     if refusal is None:
         UpdateWeightIci.validate_args(args)
         return
-    with pytest.raises(AssertionError, match=refusal):
+    with pytest.raises((AssertionError, ValueError), match=refusal):
         UpdateWeightIci.validate_args(args)
 
 
@@ -406,7 +513,8 @@ def _model_config(model_name: str, flavor: str, hf_assets_path: str):
 
 def test_model_config_refuses_split_experts_from_a_group_wider_than_the_engine(tmp_path):
     """Only grouped experts (Qwen3.5) are gathered across a shard group; an adapter that splits experts per rank
-    (GLM-4.7-Flash) fails before the load unless each engine is the whole group, or no engine receives weights."""
+    (GLM-4.7-Flash) fails before the load unless each engine is the whole group, or no engine receives weights.
+    Pipeline stages are refused for both: the local-experts export yields only a stage's own layers."""
     pytest.importorskip("torchtitan")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "tie_word_embeddings": False}))
     grouped = _model_config("qwen3_5", "debugmodel", str(tmp_path))
@@ -422,10 +530,12 @@ def test_model_config_refuses_split_experts_from_a_group_wider_than_the_engine(t
     with patch("torch.distributed.get_world_size", return_value=4):
         UpdateWeightIci.validate_model_config(args(2), grouped)
         UpdateWeightIci.validate_model_config(args(4), split)
-        # each of two pipeline stages is a shard group of 2 ranks
-        UpdateWeightIci.validate_model_config(args(2, pp=2), split)
         UpdateWeightIci.validate_model_config(args(2, train_only=True), split)
+        UpdateWeightIci.validate_model_config(args(2, pp=2, train_only=True), grouped)
         with pytest.raises(ValueError, match="regroups grouped experts only"):
             UpdateWeightIci.validate_model_config(args(2), split)
-        with pytest.raises(ValueError, match="regroups grouped experts only"):
-            UpdateWeightIci.validate_model_config(args(4, pp=2), split)
+        for model_config in (grouped, split):
+            with pytest.raises(ValueError, match=_NO_PP):
+                UpdateWeightIci.validate_model_config(args(2, pp=2), model_config)
+            with pytest.raises(ValueError, match=_NO_PP):
+                UpdateWeightIci.validate_model_config(args(4, pp=2), model_config)

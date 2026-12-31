@@ -9,15 +9,20 @@ from typing import Any
 from miles.utils import async_utils
 
 
+def model_has_routed_experts(model_config: object) -> bool:
+    """Whether a torchtitan model config has routed (MoE) experts in any layer."""
+    from torchtitan.models.common.moe import RoutedExperts
+
+    return any(
+        True for layer in model_config.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
+    )
+
+
 def model_splits_experts_per_rank(model_config: object) -> bool:
     """Whether a torchtitan model's state_dict_adapter splits its routed experts per rank."""
     from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
-    from torchtitan.models.common.moe import RoutedExperts
 
-    has_routed_experts = any(
-        True for layer in model_config.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
-    )
-    if not has_routed_experts:
+    if not model_has_routed_experts(model_config):
         return False
     adapter_cls = getattr(type(model_config)._owner, "state_dict_adapter_cls", None)
     if adapter_cls is None:
