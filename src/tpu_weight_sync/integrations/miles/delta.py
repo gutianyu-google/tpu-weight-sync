@@ -343,6 +343,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
     supports_background_sync = True
     use_weight_update_session = False  # Both modes must agree on rank-zero RPC failures before committing.
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
+    # A torchtitan iterator may regroup experts that FSDP shards by rows into one whole expert per rank and
+    # publish their blocks as `regrouped_expert_blocks` (see `_collect_regrouped_expert`).
+    accepts_regrouped_experts = True
 
     def __init__(self, args: Namespace) -> None:
         super().__init__(args)
@@ -388,6 +391,9 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self._pending_small_gathers: list[tuple[str, torch.Tensor, list[int], bool]] = []
         self._iter_included_towers = True
         self._frozen_towers: frozenset[str] = frozenset()
+        # HF name -> (number of experts, this rank's expert or None) for experts the iterator regrouped; see
+        # iteration_options for its lifetime
+        self._regrouped_experts: Mapping[str, tuple[int, int | None]] | None = None
         self._iter_t0: float | None = None
         self._prof: dict[str, float] | None = None
         self._has_pending_sync = False
@@ -473,6 +479,12 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         return self._iter_included_towers
 
     def iteration_options(self, iterator, *, exporting: bool) -> dict[str, bool]:
+        # A torchtitan iterator whose FSDP shards experts by rows (more trainer ranks than experts) regroups
+        # them to one whole expert per rank and publishes their blocks in this mapping, which it fills in place
+        # while it yields and clears when its next iteration starts. send_bucket reads it during this iteration
+        # only; after_base_weights, connect and shutdown drop the reference, so a stale mapping never reaches
+        # a later iteration. An hf export (exporting=True) runs alongside the sync, so it keeps the blocks too.
+        self._regrouped_experts = getattr(iterator, "regrouped_expert_blocks", None)
         if exporting:
             self._iter_included_towers = True
         if self._iter_included_towers:
@@ -570,6 +582,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         self.is_sender = True
         self._selector = selector
         self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
+        self._regrouped_experts = None
         self._d2h_buffers.clear()
         self._d2h_raw_buffers.clear()
         self._d2h_sources.clear()
@@ -782,6 +795,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             )
 
     def shutdown(self) -> None:
+        self._regrouped_experts = None
         if self._bg_cancel_event is not None:
             self._bg_cancel_event.set()
         registrar = self._registrar
@@ -1368,6 +1382,14 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             if tensor.is_meta:
                 self._collected_weights.append((name, tensor, None))
                 continue
+            if self._regrouped_experts and name in self._regrouped_experts:
+                if isinstance(tensor, DTensor):
+                    raise ValueError(
+                        f"[tpu-delta] regrouped expert {name!r} arrived as a DTensor with placements "
+                        f"{tensor.placements}; the iterator announced it as a plain whole expert"
+                    )
+                self._collect_regrouped_expert(name, tensor, *self._regrouped_experts[name])
+                continue
             t_sm0 = time.perf_counter() if prof is not None else 0.0
             global_shape = list(tensor.shape)
             is_dtensor = isinstance(tensor, DTensor)
@@ -1433,6 +1455,40 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 self._collected_weights.append((name, self._get_meta_placeholder(raw.shape, raw.dtype), block))
                 continue
             self._copy_owned_to_d2h(name, raw, block, global_shape)
+
+    def _collect_regrouped_expert(
+        self, name: str, tensor: torch.Tensor, num_experts: int, expert: int | None
+    ) -> None:
+        """Collect one whole expert of a grouped expert weight that the trainer shards by rows, or a placeholder.
+
+        torchtitan shards a routed-expert weight on dim 0 while ``edp_shard x ep <= num_experts`` and on its
+        matrix rows beyond that (1,024 trainer ranks and 512 experts). The weight iterator all-gathers the rows of
+        one expert tensor at a time over the row-shard group and rank ``j`` of the group keeps expert ``j`` of the
+        group's experts whole, so ``tensor`` is ``[1, ...]`` under the grouped HF name, or ``[0, ...]`` on a rank
+        that keeps none. The engines see what a trainer with one whole expert per rank sends; the sender core
+        routes the block like any dim-0 shard, and a placeholder lane produces no frames.
+        """
+        if num_experts < 1:
+            raise ValueError(
+                f"[tpu-delta] regrouped expert {name!r}: the iterator announced {num_experts} experts, need at least 1"
+            )
+        if tensor.ndim < 2 or tensor.shape[0] != (0 if expert is None else 1):
+            raise ValueError(
+                f"[tpu-delta] regrouped expert {name!r} must hold one whole expert or none, "
+                f"got shape {tuple(tensor.shape)} for expert {expert}"
+            )
+        if expert is None:
+            # The manifest requires an index inside the block; a lane that is not present is never routed.
+            block = ShardBlock(dim=0, count=num_experts, index=0)
+            placeholder = self._get_meta_placeholder((1, *tensor.shape[1:]), tensor.dtype)
+            self._collected_weights.append((name, placeholder, block))
+            return
+        if not 0 <= expert < num_experts:
+            raise ValueError(
+                f"[tpu-delta] regrouped expert {name!r}: expert {expert} outside {num_experts} experts"
+            )
+        block = ShardBlock(dim=0, count=num_experts, index=expert)
+        self._copy_owned_to_d2h(name, tensor, block, [num_experts, *tensor.shape[1:]])
 
     def invalidate_baseline(self) -> None:
         self._manifest_cache.clear()
@@ -1854,6 +1910,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
             self._collected_weights.clear()
             self._pending_small_gathers.clear()
             self._seen_names.clear()
+            self._regrouped_experts = None
             self._iter_t0 = None
             self._prof = None
         self._record_metrics(
