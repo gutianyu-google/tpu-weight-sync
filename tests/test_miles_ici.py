@@ -518,7 +518,7 @@ def test_model_config_refuses_split_experts_from_a_group_wider_than_the_engine(t
     Pipeline stages are refused for both: the local-experts export yields only a stage's own layers."""
     pytest.importorskip("torchtitan")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3", "tie_word_embeddings": False}))
-    grouped = _model_config("qwen3_5", "debugmodel", str(tmp_path))
+    grouped = _model_config("qwen3_5", "debugmodel_moe", str(tmp_path))
     split = _model_config("glm4_moe_lite", "4layer", str(tmp_path))
 
     def args(engine_size: int, *, pp: int = 1, train_only: bool = False) -> Namespace:
