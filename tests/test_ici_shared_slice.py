@@ -165,3 +165,61 @@ def test_a_one_host_engine_joins_as_before(monkeypatch: pytest.MonkeyPatch) -> N
     at_startup, after = _join_engine(monkeypatch, shared_slice.SharedSlice(4, 8, "h", 1), env, store)
     assert at_startup == {"RANK": "6", "LOCAL_RANK": "6", "WORLD_SIZE": "8", "LOCAL_WORLD_SIZE": "8"}
     assert after == {**env, "TORCH_TPU_JOB_DEVICE_IDS": "504,505,77,507"}
+
+
+@pytest.mark.parametrize(
+    ("offset", "size", "job_size", "devices_per_host"),
+    [
+        (4, 16, 8, "8"),  # a TP8 engine over devices 4-7 of host 0 and 0-3 of host 1
+        (2, 8, 4, "4"),  # a TP4 engine over two 4-device hosts, off the host boundary
+        (0, 16, 12, "8"),  # an engine of 12 ranks: host 1 holds 4 of them under LOCAL_WORLD_SIZE 8
+    ],
+)
+def test_enter_slice_env_refuses_an_engine_straddling_a_host_boundary(
+    monkeypatch: pytest.MonkeyPatch, offset: int, size: int, job_size: int, devices_per_host: str
+) -> None:
+    """After join_engine restores ``job rank % devices per host``, the further host would have no
+    ``LOCAL_RANK == 0`` leader; refused before the env changes."""
+    env = {"RANK": "0", "WORLD_SIZE": str(job_size), "LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": str(job_size)}
+    _set_job_env(monkeypatch, env, devices_per_host)
+    with pytest.raises(ValueError, match="straddles"):
+        shared_slice.enter_slice_env(shared_slice.SharedSlice(offset, size, "h", 1))
+    assert _env(*_JOB_ENV) == tuple(env[key] for key in _JOB_ENV)
+
+
+@pytest.mark.parametrize(
+    ("offset", "size", "job_size", "devices_per_host"), [(8, 24, 16, "8"), (12, 16, 4, "8")]
+)
+def test_enter_slice_env_accepts_a_host_aligned_or_one_host_engine(
+    monkeypatch: pytest.MonkeyPatch, offset: int, size: int, job_size: int, devices_per_host: str
+) -> None:
+    """A TP16 engine filling hosts 1-2, and a TP4 engine on the second half of host 1, both pass."""
+    env = {"RANK": "0", "WORLD_SIZE": str(job_size), "LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": str(job_size)}
+    _set_job_env(monkeypatch, env, devices_per_host)
+    assert shared_slice.enter_slice_env(
+        shared_slice.SharedSlice(offset, size, "h", 1)
+    ) == shared_slice.JobRank(0, job_size)
+
+
+@pytest.mark.parametrize("devices_per_host", ["0", "-1"])
+def test_enter_slice_env_refuses_fewer_than_one_device_per_host(
+    monkeypatch: pytest.MonkeyPatch, devices_per_host: str
+) -> None:
+    """``"0"`` is a truthy string: it must not read as 0 devices per host and divide by zero after RANK changed."""
+    env = {"RANK": "0", "WORLD_SIZE": "8", "LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "8"}
+    _set_job_env(monkeypatch, env, devices_per_host)
+    with pytest.raises(ValueError, match=shared_slice.DEVICES_PER_HOST_ENV_VAR):
+        shared_slice.enter_slice_env(shared_slice.SharedSlice(0, 8, "h", 1))
+    assert _env(*_JOB_ENV) == tuple(env[key] for key in _JOB_ENV)
+
+
+@pytest.mark.parametrize("job_rank", ["-1", "8", "12"])
+def test_enter_slice_env_refuses_a_rank_outside_the_engine(
+    monkeypatch: pytest.MonkeyPatch, job_rank: str
+) -> None:
+    """A RANK outside 0..WORLD_SIZE-1 would land on another job's slice rank; refused before the env changes."""
+    env = {"RANK": job_rank, "WORLD_SIZE": "8", "LOCAL_RANK": job_rank, "LOCAL_WORLD_SIZE": "8"}
+    _set_job_env(monkeypatch, env, "8")
+    with pytest.raises(ValueError, match="RANK"):
+        shared_slice.enter_slice_env(shared_slice.SharedSlice(8, 24, "h", 1))
+    assert _env(*_JOB_ENV) == tuple(env[key] for key in _JOB_ENV)
